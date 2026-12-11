@@ -72,7 +72,7 @@ else
   TAR_URL="$(grep -o '"browser_download_url": *"[^"]*/'"$ASSET"'"' "$WORK/release.json" | head -1 | sed 's/.*"\(https[^"]*\)"$/\1/')"
   SUMS_URL="$(grep -o '"browser_download_url": *"[^"]*/SHA256SUMS"' "$WORK/release.json" | head -1 | sed 's/.*"\(https[^"]*\)"$/\1/')"
 fi
-[ -n "$TAG" ] && [ "$TAG" != "null" ] || die "no release tag found"
+if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then die "no release tag found"; fi
 [ -n "$TAR_URL" ] || die "release $TAG has no asset named $ASSET"
 [ -n "$SUMS_URL" ] || die "release $TAG has no SHA256SUMS"
 WANT="${TAG#v}"

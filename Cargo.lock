@@ -1536,11 +1536,12 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rvault-sync-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "futures-util",
  "rand 0.8.8",
  "ratatui",
  "reqwest",

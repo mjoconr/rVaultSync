@@ -13,18 +13,24 @@ use std::sync::{Arc, Mutex};
 
 use axum::{
     extract::{DefaultBodyLimit, Path as UrlPath, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    http::{header::HeaderName, HeaderMap, HeaderValue, StatusCode},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
 use base64::Engine;
+use futures_util::stream::{self, Stream};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+pub mod events;
 pub mod protocol;
 pub mod store;
+use events::{EventHub, Subscription, VaultEvent};
 use protocol::{Envelope, ErrorResponse, PullResponse, PushRequest, PushResponse, StoredEnvelope};
 pub use store::valid_id;
 
@@ -152,6 +158,7 @@ pub struct AppState {
     db: Mutex<Connection>,
     auth: AuthConfig,
     limits: Limits,
+    events: Arc<EventHub>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -242,6 +249,7 @@ pub fn state_with_limits(conn: Connection, auth: AuthConfig, limits: Limits) -> 
         db: Mutex::new(conn),
         auth,
         limits,
+        events: Arc::new(EventHub::default()),
     })
 }
 
@@ -251,6 +259,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/health", get(health))
         .route("/v1/vaults/{vault_id}/push", post(push))
         .route("/v1/vaults/{vault_id}/pull", get(pull))
+        .route("/v1/vaults/{vault_id}/events", get(events))
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
@@ -423,6 +432,93 @@ fn pull_db(
     })
 }
 
+/// `GET /v1/vaults/{vault_id}/events`: a Server-Sent Events stream that tells
+/// a client when its vault changed. Strictly zero-knowledge: events carry only
+/// the vault's newest `seq` (and how many envelopes a push added).
+///
+/// * `event: ready` right after connecting, with the current `seq`, so a
+///   reconnecting client can tell at once whether it missed anything.
+/// * `event: update` whenever a push commits, with the new `seq` and `count`.
+///   If a listener falls too far behind it gets one catch-up `update` with
+///   the latest `seq` (and `count` 0) instead.
+async fn events(
+    State(state): State<SharedState>,
+    UrlPath(vault_id): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    authorize(&state, &headers, &vault_id).await?;
+    // Subscribe before reading `seq` so no push can slip between the two.
+    let sub = state.events.subscribe(&vault_id);
+    let seq = {
+        let st = Arc::clone(&state);
+        let vault = vault_id.clone();
+        run_blocking(move || {
+            let conn = st.db.lock().map_err(internal)?;
+            latest_seq(&conn, &vault).map_err(internal)
+        })
+        .await?
+    };
+    let mut resp = Sse::new(event_stream(state, vault_id, sub, seq))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(std::time::Duration::from_secs(25))
+                .text("keepalive"),
+        )
+        .into_response();
+    // Tell Caddy / nginx to flush every event instead of buffering.
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(resp)
+}
+
+enum Phase {
+    Ready(i64),
+    Live,
+}
+
+fn sse_event(name: &str, seq: i64, count: Option<usize>) -> Event {
+    let data = match count {
+        Some(count) => serde_json::json!({"seq": seq, "count": count}),
+        None => serde_json::json!({"seq": seq}),
+    };
+    Event::default().event(name).data(data.to_string())
+}
+
+fn event_stream(
+    state: SharedState,
+    vault_id: String,
+    sub: Subscription,
+    seq: i64,
+) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
+    stream::unfold(
+        (Phase::Ready(seq), sub, state, vault_id),
+        |(phase, mut sub, state, vault_id)| async move {
+            let ev = match phase {
+                Phase::Ready(seq) => sse_event("ready", seq, None),
+                Phase::Live => match sub.recv().await {
+                    Ok(VaultEvent { seq, count }) => sse_event("update", seq, Some(count)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Missed some events: resync the client to the latest seq.
+                        let st = Arc::clone(&state);
+                        let vault = vault_id.clone();
+                        let seq = run_blocking(move || {
+                            let conn = st.db.lock().map_err(internal)?;
+                            latest_seq(&conn, &vault).map_err(internal)
+                        })
+                        .await
+                        .ok()?;
+                        sse_event("update", seq, Some(0))
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                },
+            };
+            Some((Ok(ev), (Phase::Live, sub, state, vault_id)))
+        },
+    )
+}
+
 async fn push(
     State(state): State<SharedState>,
     UrlPath(vault_id): UrlPath<String>,
@@ -516,6 +612,16 @@ fn push_db(
     let latest = latest_seq(&tx, vault_id).map_err(internal)?;
     tx.commit().map_err(internal)?;
     tracing::info!(vault = %vault_id, count = req.envelopes.len(), latest, "push accepted");
+    if !req.envelopes.is_empty() {
+        // Wake live listeners (seq + count only, never record data).
+        state.events.publish(
+            vault_id,
+            VaultEvent {
+                seq: latest,
+                count: req.envelopes.len(),
+            },
+        );
+    }
     Ok(PushResponse {
         accepted: req.envelopes.len(),
         latest_seq: latest,

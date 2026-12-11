@@ -52,7 +52,7 @@ cargo build --release
     token create example-vault --app rContact --label "Laptop"
 
 curl -s http://127.0.0.1:8787/health
-# {"status":"ok","service":"rvault-sync-server","version":"0.1.0"}
+# {"status":"ok","service":"rvault-sync-server","version":"0.2.0"}
 curl -s -H "Authorization: Bearer <token>" \
     "http://127.0.0.1:8787/v1/vaults/example-vault/pull?since=0"
 # {"envelopes":[],"latest_seq":0,"has_more":false}
@@ -71,6 +71,7 @@ that vault. Vault, record and device ids are 1–128 chars of `A-Z a-z 0-9 - _`.
 | `GET /health` | `{"status":"ok","service":"rvault-sync-server","version":"…"}` |
 | `GET /v1/vaults/{vault_id}/pull?since={seq}[&limit={n}]` | `PullResponse {envelopes:[{seq, record_id, device_id, updated_at, deleted, ciphertext}], latest_seq, has_more}` — `limit` is optional, clamped to `1..=500`, default `500` |
 | `POST /v1/vaults/{vault_id}/push` | `PushRequest {base_seq, envelopes:[{record_id, device_id, updated_at, deleted, ciphertext}]}` → `PushResponse {accepted, latest_seq}` |
+| `GET /v1/vaults/{vault_id}/events` | Server-Sent Events stream of live-update wake-ups (see [Live updates](#live-updates-sse)) |
 
 - `ciphertext` is base64; the server stores the decoded bytes.
 - **Optimistic concurrency:** if any pushed record changed on the server after
@@ -80,6 +81,44 @@ that vault. Vault, record and device ids are 1–128 chars of `A-Z a-z 0-9 - _`.
   otherwise).
 - **Compaction:** only the newest version of each record is kept.
 - Limits: over-size records, too many records, or an over-size body → **413**.
+
+### Live updates (SSE)
+
+`GET /v1/vaults/{vault_id}/events` keeps one HTTP connection open and tells a
+client when its vault changed, so apps can sync within a second instead of
+polling. It uses the same `Authorization: Bearer <token>` check as `pull` and
+`push` (**401** for a missing or wrong token, **400** for a malformed vault id)
+and answers with `Content-Type: text/event-stream`, `Cache-Control: no-cache`
+and `X-Accel-Buffering: no`.
+
+```
+event: ready
+data: {"seq":1103}
+
+event: update
+data: {"seq":1104,"count":1}
+```
+
+- `ready` is sent immediately after connecting with the vault's current newest
+  `seq` (`0` when empty). A client that reconnects compares it with the `seq`
+  it last pulled and pulls again if it is behind, so nothing is missed while
+  offline.
+- `update` is sent to every listener of the vault whenever a push commits at
+  least one envelope: `seq` is the vault's new newest `seq`, `count` the number
+  of envelopes in that push. A listener that falls too far behind gets a single
+  catch-up `update` with the latest `seq` and `count` `0`.
+- Events are **zero-knowledge**: only `seq` and `count`, never ciphertext,
+  record ids or device ids. Treat them as a wake-up, then `pull?since=…`.
+- A `: keepalive` comment is sent every 25 seconds so proxies and NATs keep the
+  connection open. Clients should reconnect (with backoff) if it drops and
+  fall back to pull-on-demand against servers older than `0.2.0` (they answer
+  **404**).
+- Behind **Caddy** (see [`deploy/Caddyfile.example`](deploy/Caddyfile.example))
+  and nginx this works out of the box: Caddy streams `text/event-stream`
+  responses as they are written, and the `X-Accel-Buffering: no` header tells
+  nginx not to buffer them. No extra proxy configuration is needed.
+- Event state is in memory only; a server restart simply drops the
+  connections and clients reconnect.
 
 The Rust types live in [`src/protocol.rs`](src/protocol.rs) with golden JSON
 tests that pin the exact bytes existing clients send and expect.
