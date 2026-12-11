@@ -1,0 +1,15 @@
+[Unit]
+Description=Update rvault-sync-server from GitHub Releases (verified, with rollback)
+Documentation=https://github.com/mjoconr/rVaultSync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Optional overrides (RVAULT_SYNC_UPDATE_REPO, _BIN, _SERVICE, _HEALTH_URL, …).
+EnvironmentFile=-/etc/rvault-sync/update.env
+ExecStart=/usr/local/sbin/rvault-sync-update.sh
+# Needs root to replace /usr/local/bin/rvault-sync-server and restart the unit.
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true

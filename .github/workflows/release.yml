@@ -1,0 +1,109 @@
+name: Release
+
+# Push a tag like v0.1.0 (after bumping `version` in Cargo.toml) or run the
+# workflow by hand. It publishes a GitHub Release containing:
+#   * rvault-sync-server-x86_64-unknown-linux-gnu.tar.gz
+#   * rvault-sync-server-aarch64-unknown-linux-gnu.tar.gz
+#   * SHA256SUMS (checked by deploy/update.sh)
+# plus a signed build-provenance attestation for every tarball
+# (verify with `gh attestation verify <file> --repo mjoconr/rVaultSync`).
+# The release is created only after every asset is built, so
+# releases/latest and deploy/update.sh never see a half-uploaded release.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Native runners for both architectures; Ubuntu 22.04 keeps the
+          # glibc requirement low enough for Debian 12 / Ubuntu 22.04 LXCs.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Check the tag matches Cargo.toml
+        run: |
+          set -euo pipefail
+          want="${RELEASE_TAG#v}"
+          have="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')"
+          [ "$want" = "$have" ] || { echo "tag $RELEASE_TAG != Cargo.toml version $have" >&2; exit 1; }
+      - name: Test
+        run: cargo test --locked --release
+      - name: Build
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="rvault-sync-server-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/rvault-sync-server" "dist/$name/"
+          cp LICENSE README.md "dist/$name/"
+          cp -r deploy "dist/$name/"
+          "dist/$name/rvault-sync-server" --version
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rvault-sync-server-${{ matrix.target }}
+          path: dist/rvault-sync-server-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum rvault-sync-server-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/rvault-sync-server-*.tar.gz
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" dist/*.tar.gz dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "rvault-sync-server $RELEASE_TAG" \
+            --notes "Linux x86_64 and aarch64 builds of rvault-sync-server. Verify with SHA256SUMS (deploy/update.sh does this automatically) or \`gh attestation verify <tarball> --repo $GITHUB_REPOSITORY\`."

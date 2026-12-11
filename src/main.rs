@@ -1,0 +1,517 @@
+//! `rvault-sync-server` binary.
+//!
+//! ```text
+//! # Serve (default when no subcommand is given — what systemd runs):
+//! rvault-sync-server --db /var/lib/rvault-sync/sync.sqlite --bind 127.0.0.1:8787
+//!
+//! # Administer over SSH (no web admin surface at all):
+//! sudo -u rvault-sync rvault-sync-server admin
+//! sudo -u rvault-sync rvault-sync-server token create <vault_id> --app rContact --label "Laptop"
+//! ```
+//! Put it behind HTTPS (Caddy / nginx / Tailscale) — see README.
+//!
+//! Every `RVAULT_SYNC_*` variable falls back to the matching
+//! `RCONTACT_SYNC_*` and then `RVAULTWIKI_SYNC_*` variable, so an existing
+//! `rcontact-sync-server` / `rvaultwiki-sync-server` environment file keeps
+//! working unchanged.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+use rvault_sync_server::{
+    open_db, open_existing_db, serve, state_with_limits, store, AuthConfig, Limits,
+};
+use tracing_subscriber::EnvFilter;
+use zeroize::Zeroizing;
+
+mod cli;
+mod tui;
+
+/// Default database for `serve` when neither `--db` nor `RVAULT_SYNC_DB` is set.
+const SERVE_DEFAULT_DB: &str = "rvault-sync.sqlite";
+/// Documented systemd database locations, newest layout first. The legacy
+/// paths let admin commands find an in-place-upgraded database.
+const SYSTEM_DBS: &[&str] = &[
+    "/var/lib/rvault-sync/sync.sqlite",
+    "/var/lib/rcontact/sync.sqlite",
+    "/var/lib/rvaultwiki/sync.sqlite",
+];
+/// Documented systemd environment files, newest layout first.
+const SYSTEM_ENVS: &[&str] = &[
+    "/etc/rvault-sync/sync.env",
+    "/etc/rcontact/sync.env",
+    "/etc/rvaultwiki/sync.env",
+];
+/// Env var prefixes, in priority order.
+const ENV_PREFIXES: &[&str] = &["RVAULT_SYNC_", "RCONTACT_SYNC_", "RVAULTWIKI_SYNC_"];
+/// Settings that accept legacy-prefixed env vars.
+const ENV_KEYS: &[&str] = &[
+    "DB",
+    "BIND",
+    "TOKEN",
+    "TOKENS",
+    "TOKEN_FILE",
+    "MAX_CIPHERTEXT_MIB",
+    "MAX_BODY_MIB",
+];
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "rvault-sync-server",
+    version,
+    about = "App-agnostic zero-knowledge sync server (rContact, rVaultWiki, …)",
+    long_about = "App-agnostic zero-knowledge sync server for rContact, rVaultWiki and\n\
+        any other app that speaks the rVaultSync protocol.\n\n\
+        With no subcommand it serves the HTTP sync API (same as `serve`).\n\
+        Administration (vaults, app tags, per-vault tokens) is SSH-only: run `admin`\n\
+        (alias `tui`) for the interactive TUI, or the `vault` / `token` subcommands.\n\n\
+        Every RVAULT_SYNC_* variable falls back to RCONTACT_SYNC_* and then\n\
+        RVAULTWIKI_SYNC_*, so existing deployments upgrade in place.",
+    after_help = "Examples:\n  \
+        rvault-sync-server --db /var/lib/rvault-sync/sync.sqlite        # serve\n  \
+        sudo -u rvault-sync rvault-sync-server admin                    # interactive TUI\n  \
+        sudo -u rvault-sync rvault-sync-server vault list\n  \
+        sudo -u rvault-sync rvault-sync-server vault tag <vault_id> --app rVaultWiki --note \"Work wiki\"\n  \
+        sudo -u rvault-sync rvault-sync-server token create <vault_id> --app rContact --label \"Laptop\"\n  \
+        sudo -u rvault-sync rvault-sync-server token rotate <vault_id>\n  \
+        sudo -u rvault-sync rvault-sync-server token revoke <token_id>"
+)]
+struct Cli {
+    /// SQLite database file. Admin commands fall back to RVAULT_SYNC_DB (or a
+    /// legacy RCONTACT_SYNC_DB / RVAULTWIKI_SYNC_DB) in /etc/rvault-sync/sync.env,
+    /// /etc/rcontact/sync.env or /etc/rvaultwiki/sync.env, then the matching
+    /// /var/lib/…/sync.sqlite.
+    #[arg(long, env = "RVAULT_SYNC_DB", global = true)]
+    db: Option<PathBuf>,
+    #[command(flatten)]
+    serve: ServeArgs,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Args, Debug, Clone)]
+struct ServeArgs {
+    /// Address to listen on. Keep 127.0.0.1 and put a TLS reverse proxy in front.
+    #[arg(long, env = "RVAULT_SYNC_BIND", default_value = "127.0.0.1:8787")]
+    bind: String,
+    /// Token accepted for ALL vaults (min 16 chars). Prefer the env var or
+    /// --token-file over the flag. Per-vault DB tokens are recommended.
+    #[arg(long, env = "RVAULT_SYNC_TOKEN", hide_env_values = true)]
+    token: Option<String>,
+    /// File whose first line is a token accepted for ALL vaults (min 16 chars).
+    #[arg(long, env = "RVAULT_SYNC_TOKEN_FILE")]
+    token_file: Option<PathBuf>,
+    /// Per-vault tokens: "vault_id=token,vault_id2=token2".
+    #[arg(long, env = "RVAULT_SYNC_TOKENS", hide_env_values = true)]
+    vault_tokens: Option<String>,
+    /// Max size of one encrypted record, in MiB (base64-decoded).
+    #[arg(long, env = "RVAULT_SYNC_MAX_CIPHERTEXT_MIB", default_value_t = 32)]
+    max_ciphertext_mib: usize,
+    /// Max size of one push request body, in MiB.
+    #[arg(long, env = "RVAULT_SYNC_MAX_BODY_MIB", default_value_t = 160)]
+    max_body_mib: usize,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Serve the HTTP sync API (the default when no subcommand is given).
+    Serve(ServeArgs),
+    /// Interactive terminal UI for vaults, app tags and tokens (run over SSH).
+    #[command(visible_alias = "tui")]
+    Admin,
+    /// Inspect, tag or delete vaults stored on this server.
+    #[command(subcommand)]
+    Vault(VaultCmd),
+    /// Manage per-vault Bearer tokens (stored only as SHA-256 hashes).
+    #[command(subcommand)]
+    Token(TokenCmd),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum VaultCmd {
+    /// List vaults: app, records, tombstones, size, last update, tokens, note.
+    List,
+    /// Set a vault's non-secret app tag and/or note (`""` clears a field).
+    #[command(visible_alias = "set-meta")]
+    Tag {
+        vault_id: String,
+        /// App that owns the vault, e.g. "rContact" or "rVaultWiki".
+        #[arg(long)]
+        app: Option<String>,
+        /// Free-text operator note, e.g. "Family contacts".
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Delete a vault's encrypted records, its tokens and its tag/note.
+    Delete {
+        vault_id: String,
+        /// Required: confirm the deletion.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TokenCmd {
+    /// List tokens (never shows token values — only ids and metadata).
+    List {
+        /// Only tokens for this vault.
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    /// Issue a new token for a vault. The token is printed once on stdout.
+    Create {
+        vault_id: String,
+        /// Who/what uses it, e.g. "Laptop" or "Phone".
+        #[arg(long, default_value = "")]
+        label: String,
+        /// Also tag the vault with this app, e.g. "rContact" or "rVaultWiki".
+        #[arg(long)]
+        app: Option<String>,
+        /// Also set the vault's note.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Revoke all active tokens of a vault and issue a fresh one (printed once).
+    Rotate {
+        vault_id: String,
+        /// Label for the new token (default: the previous token's label).
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Revoke one token by its id (see `token list`).
+    Revoke { token_id: String },
+}
+
+/// Value of setting `key` from the environment: `RVAULT_SYNC_<key>`, else
+/// `RCONTACT_SYNC_<key>`, else `RVAULTWIKI_SYNC_<key>` (empty values skipped).
+fn env_with_fallback(key: &str, get: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
+    ENV_PREFIXES.iter().find_map(|p| {
+        let name = format!("{p}{key}");
+        get(&name).filter(|v| !v.is_empty()).map(|v| (name, v))
+    })
+}
+
+/// Copy legacy `RCONTACT_SYNC_*` / `RVAULTWIKI_SYNC_*` values into unset
+/// `RVAULT_SYNC_*` variables before clap reads them. Runs first thing in
+/// `main`, while the process is still single-threaded.
+fn apply_legacy_env() {
+    for key in ENV_KEYS {
+        let target = format!("RVAULT_SYNC_{key}");
+        match std::env::var_os(&target) {
+            Some(v) if !v.is_empty() => continue,
+            // `RVAULT_SYNC_X=` (empty) means unset, not "empty value".
+            Some(_) => std::env::remove_var(&target),
+            None => {}
+        }
+        if let Some((_, v)) = env_with_fallback(key, |n| std::env::var(n).ok()) {
+            std::env::set_var(&target, v);
+        }
+    }
+}
+
+/// Database for admin commands: `--db` / `RVAULT_SYNC_DB` (or a legacy
+/// equivalent), else the DB line of the first readable system env file, else
+/// the first existing system database, else the serve default.
+fn admin_db(flag: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = flag {
+        return p;
+    }
+    for env in SYSTEM_ENVS {
+        if let Some(p) = std::fs::read_to_string(env)
+            .ok()
+            .and_then(|s| db_from_env_file(&s))
+        {
+            return p;
+        }
+    }
+    for db in SYSTEM_DBS {
+        if Path::new(db).is_file() {
+            return PathBuf::from(db);
+        }
+    }
+    PathBuf::from(SERVE_DEFAULT_DB)
+}
+
+/// The database path in an env file, honouring the same prefix priority.
+fn db_from_env_file(contents: &str) -> Option<PathBuf> {
+    let get = |name: &str| {
+        contents.lines().find_map(|l| {
+            let l = l.trim();
+            let v = l
+                .strip_prefix("export ")
+                .unwrap_or(l)
+                .strip_prefix(name)?
+                .strip_prefix('=')?;
+            Some(v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+        })
+    };
+    env_with_fallback("DB", get).map(|(_, v)| PathBuf::from(v))
+}
+
+fn main() -> ExitCode {
+    apply_legacy_env();
+    let cli = Cli::parse();
+    let result = match cli.cmd {
+        None => run_serve(cli.db, cli.serve),
+        Some(Cmd::Serve(args)) => run_serve(cli.db, args),
+        Some(Cmd::Admin) => {
+            let db = admin_db(cli.db);
+            open_existing_db(&db)
+                .and_then(|conn| tui::run(conn, &db).map_err(|e| format!("terminal error: {e}")))
+        }
+        Some(Cmd::Vault(c)) => {
+            let db = admin_db(cli.db);
+            open_existing_db(&db).and_then(|mut conn| cli::vault(&mut conn, c))
+        }
+        Some(Cmd::Token(c)) => {
+            let db = admin_db(cli.db);
+            open_existing_db(&db).and_then(|mut conn| cli::token(&mut conn, c))
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Global token from `--token-file`: first non-empty line, trimmed.
+fn read_token_file(path: &Path) -> Result<Zeroizing<String>, String> {
+    let raw = Zeroizing::new(
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read token file {}: {e}", path.display()))?,
+    );
+    raw.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| Zeroizing::new(l.to_string()))
+        .ok_or_else(|| format!("token file {} is empty", path.display()))
+}
+
+fn build_auth(args: &ServeArgs) -> Result<AuthConfig, String> {
+    let mut auth = AuthConfig::default();
+    let file_token = args
+        .token_file
+        .as_deref()
+        .map(read_token_file)
+        .transpose()?;
+    for t in [
+        args.token.as_deref(),
+        file_token.as_deref().map(String::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if t.len() < 16 {
+            return Err("RVAULT_SYNC_TOKEN / token file must be at least 16 characters".into());
+        }
+        auth = auth.with_global_token(t);
+    }
+    if let Some(spec) = &args.vault_tokens {
+        auth = auth.parse_vault_tokens(spec)?;
+    }
+    Ok(auth)
+}
+
+fn run_serve(db: Option<PathBuf>, args: ServeArgs) -> Result<(), String> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+    let db = db.unwrap_or_else(|| PathBuf::from(SERVE_DEFAULT_DB));
+    let auth = build_auth(&args)?;
+    let limits = Limits::from_mib(args.max_ciphertext_mib, args.max_body_mib)?;
+
+    let conn = open_db(&db).map_err(|e| format!("cannot open {}: {e}", db.display()))?;
+    let db_tokens = store::active_token_count(&conn).map_err(|e| e.to_string())?;
+    if auth.is_empty() && db_tokens == 0 {
+        tracing::warn!(
+            "no tokens configured yet: every request will be rejected until you run \
+             `rvault-sync-server token create <vault_id>` (or set RVAULT_SYNC_TOKENS)"
+        );
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(&args.bind)
+            .await
+            .map_err(|e| format!("cannot bind {}: {e}", args.bind))?;
+        tracing::info!(
+            "rvault-sync-server listening on {} (db: {}, {} active db token(s), max record {} MiB, max body {} MiB)",
+            listener.local_addr().map_err(|e| e.to_string())?,
+            db.display(),
+            db_tokens,
+            args.max_ciphertext_mib,
+            args.max_body_mib,
+        );
+        tokio::select! {
+            r = serve(listener, state_with_limits(conn, auth, limits)) => r.map_err(|e| e.to_string())?,
+            _ = shutdown_signal() => tracing::info!("shutting down"),
+        }
+        Ok(())
+    })
+}
+
+/// Ctrl-C, or SIGTERM from `systemctl stop` / restart.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::collections::HashMap;
+
+    #[test]
+    fn cli_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn no_subcommand_means_serve() {
+        let c = Cli::try_parse_from(["x", "--db", "a.sqlite", "--bind", "0.0.0.0:1"]).unwrap();
+        assert!(c.cmd.is_none());
+        assert_eq!(c.serve.bind, "0.0.0.0:1");
+        let c = Cli::try_parse_from(["x", "token", "list", "--db", "b.sqlite"]).unwrap();
+        assert_eq!(c.db, Some(PathBuf::from("b.sqlite")));
+        let c = Cli::try_parse_from(["x", "tui"]).unwrap();
+        assert!(matches!(c.cmd, Some(Cmd::Admin)));
+        let c = Cli::try_parse_from(["x", "vault", "set-meta", "v1", "--app", "rContact"]).unwrap();
+        assert!(matches!(c.cmd, Some(Cmd::Vault(VaultCmd::Tag { .. }))));
+    }
+
+    #[test]
+    fn size_flags_parse() {
+        let c = Cli::try_parse_from(["x"]).unwrap();
+        if std::env::var_os("RVAULT_SYNC_MAX_CIPHERTEXT_MIB").is_none() {
+            assert_eq!(c.serve.max_ciphertext_mib, 32);
+        }
+        if std::env::var_os("RVAULT_SYNC_MAX_BODY_MIB").is_none() {
+            assert_eq!(c.serve.max_body_mib, 160);
+        }
+        let c = Cli::try_parse_from([
+            "x",
+            "serve",
+            "--max-ciphertext-mib",
+            "4",
+            "--max-body-mib",
+            "64",
+        ])
+        .unwrap();
+        let Some(Cmd::Serve(a)) = c.cmd else { panic!() };
+        assert_eq!((a.max_ciphertext_mib, a.max_body_mib), (4, 64));
+    }
+
+    #[test]
+    fn env_prefix_priority() {
+        let env: HashMap<&str, &str> = [
+            ("RCONTACT_SYNC_DB", "/legacy/contact.sqlite"),
+            ("RVAULTWIKI_SYNC_DB", "/legacy/wiki.sqlite"),
+            ("RVAULTWIKI_SYNC_BIND", "127.0.0.1:8788"),
+            ("RVAULT_SYNC_TOKEN", ""),
+            ("RCONTACT_SYNC_TOKEN", "legacy-token-0123456789"),
+            ("RVAULT_SYNC_TOKENS", "v=new-token-0123456789"),
+            ("RCONTACT_SYNC_TOKENS", "v=old-token-0123456789"),
+        ]
+        .into_iter()
+        .collect();
+        let get = |n: &str| env.get(n).map(|v| (*v).to_string());
+        assert_eq!(
+            env_with_fallback("DB", get).unwrap().1,
+            "/legacy/contact.sqlite"
+        );
+        assert_eq!(env_with_fallback("BIND", get).unwrap().1, "127.0.0.1:8788");
+        assert_eq!(
+            env_with_fallback("TOKEN", get).unwrap(),
+            (
+                "RCONTACT_SYNC_TOKEN".to_string(),
+                "legacy-token-0123456789".to_string()
+            ),
+            "empty new-style value falls through"
+        );
+        assert_eq!(
+            env_with_fallback("TOKENS", get).unwrap().1,
+            "v=new-token-0123456789"
+        );
+        assert_eq!(env_with_fallback("TOKEN_FILE", get), None);
+    }
+
+    #[test]
+    fn env_file_db_parsing() {
+        assert_eq!(
+            db_from_env_file(
+                "# c\nRVAULT_SYNC_BIND=x\nRVAULT_SYNC_DB=/var/lib/rvault-sync/s.sqlite\n"
+            ),
+            Some(PathBuf::from("/var/lib/rvault-sync/s.sqlite"))
+        );
+        assert_eq!(
+            db_from_env_file("export RVAULT_SYNC_DB=\"/d b\"\n"),
+            Some(PathBuf::from("/d b"))
+        );
+        // Legacy env files keep working unchanged.
+        assert_eq!(
+            db_from_env_file("RCONTACT_SYNC_DB=/var/lib/rcontact/sync.sqlite\n"),
+            Some(PathBuf::from("/var/lib/rcontact/sync.sqlite"))
+        );
+        assert_eq!(
+            db_from_env_file("RVAULTWIKI_SYNC_DB='/var/lib/rvaultwiki/sync.sqlite'\n"),
+            Some(PathBuf::from("/var/lib/rvaultwiki/sync.sqlite"))
+        );
+        // New name wins over a legacy one in the same file.
+        assert_eq!(
+            db_from_env_file("RCONTACT_SYNC_DB=/old\nRVAULT_SYNC_DB=/new\n"),
+            Some(PathBuf::from("/new"))
+        );
+        assert_eq!(db_from_env_file("RVAULT_SYNC_TOKEN=abc\n"), None);
+        assert_eq!(db_from_env_file("RVAULT_SYNC_DBX=/nope\n"), None);
+    }
+
+    #[test]
+    fn token_file_and_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("token");
+        std::fs::write(&f, "\n  file-token-0123456789  \nignored\n").unwrap();
+        assert_eq!(
+            read_token_file(&f).unwrap().as_str(),
+            "file-token-0123456789"
+        );
+        let mut args = Cli::try_parse_from(["x"]).unwrap().serve;
+        args.token = None;
+        args.vault_tokens = None;
+        args.token_file = Some(f.clone());
+        assert!(!build_auth(&args).unwrap().is_empty());
+        std::fs::write(&f, "short\n").unwrap();
+        assert!(build_auth(&args).is_err());
+        std::fs::write(&f, "\n\n").unwrap();
+        assert!(build_auth(&args).is_err());
+        args.token_file = Some(dir.path().join("missing"));
+        assert!(build_auth(&args).is_err());
+    }
+}

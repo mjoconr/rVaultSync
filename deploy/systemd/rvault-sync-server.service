@@ -1,0 +1,63 @@
+# rVaultSync zero-knowledge sync server (rContact, rVaultWiki, …).
+# Install: see "Proxmox LXC + Caddy setup" in README.md
+#   sudo useradd --system --home /var/lib/rvault-sync --shell /usr/sbin/nologin rvault-sync
+#   sudo install -m 0644 rvault-sync-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now rvault-sync-server
+
+[Unit]
+Description=rVaultSync server (zero-knowledge sync for rContact, rVaultWiki, ...)
+Documentation=https://github.com/mjoconr/rVaultSync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Dedicated system user (not DynamicUser) so `sudo -u rvault-sync
+# rvault-sync-server admin` can open the same database over SSH.
+User=rvault-sync
+Group=rvault-sync
+# Creates /var/lib/rvault-sync (0700, owned by rvault-sync).
+StateDirectory=rvault-sync
+StateDirectoryMode=0700
+Environment=RVAULT_SYNC_DB=/var/lib/rvault-sync/sync.sqlite
+Environment=RVAULT_SYNC_BIND=127.0.0.1:8787
+# Optional overrides: RVAULT_SYNC_BIND, RVAULT_SYNC_MAX_CIPHERTEXT_MIB,
+# RVAULT_SYNC_MAX_BODY_MIB, legacy RVAULT_SYNC_TOKENS / RVAULT_SYNC_TOKEN(_FILE).
+# Per-vault tokens: `sudo -u rvault-sync rvault-sync-server admin` — no restart needed.
+EnvironmentFile=-/etc/rvault-sync/sync.env
+ExecStart=/usr/local/bin/rvault-sync-server serve
+Restart=on-failure
+RestartSec=3
+
+# --- Hardening -----------------------------------------------------------
+# UMask 0077 + the server's own chmod keep sync.sqlite (and -wal/-shm) at 0600.
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/rvault-sync
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RemoveIPC=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
