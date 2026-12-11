@@ -28,6 +28,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub mod events;
+pub mod invite;
 pub mod protocol;
 pub mod store;
 use events::{EventHub, Subscription, VaultEvent};

@@ -19,6 +19,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 use rusqlite::Connection;
+use rvault_sync_server::invite::{normalize_url, InvitePayload};
 use rvault_sync_server::store::{self, fmt_bytes, fmt_ts, valid_id, TokenInfo, VaultInfo};
 use zeroize::Zeroizing;
 
@@ -34,8 +35,10 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub fn run(conn: Connection, db_path: &Path) -> std::io::Result<()> {
+/// `public_url` pre-fills the invite form (from `RVAULT_SYNC_PUBLIC_URL`; may be empty).
+pub fn run(conn: Connection, db_path: &Path, public_url: String) -> std::io::Result<()> {
     let mut app = App::new(conn, db_path.display().to_string());
+    app.public_url = public_url;
     // `ratatui::init` enters raw mode + the alternate screen and installs a
     // panic hook that restores the terminal before the panic message prints.
     let mut terminal = ratatui::init();
@@ -93,7 +96,26 @@ enum Confirm {
     Delete { vault_id: String, typed: String },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InviteField {
+    Url,
+    App,
+    Label,
+}
+
+/// "New invite" form: server URL, optional app, optional label/note.
+struct InviteForm {
+    url: String,
+    app: String,
+    label: String,
+    field: InviteField,
+    error: Option<String>,
+}
+
 struct Shown {
+    /// Set for an invite: the full `rvault-invite:v1:…` code (copied by `c`
+    /// instead of the bare token).
+    code: Option<Zeroizing<String>>,
     token: Zeroizing<String>,
     token_id: String,
     vault_id: String,
@@ -107,6 +129,7 @@ enum Mode {
     Normal,
     Input(Form),
     Meta(MetaForm),
+    Invite(InviteForm),
     Confirm(Confirm),
     Show(Shown),
 }
@@ -114,6 +137,8 @@ enum Mode {
 struct App {
     conn: Connection,
     db_path: String,
+    /// Default server URL for new invites.
+    public_url: String,
     vaults: Vec<VaultInfo>,
     tokens: Vec<TokenInfo>,
     active_total: i64,
@@ -139,6 +164,7 @@ impl App {
         let mut app = Self {
             conn,
             db_path,
+            public_url: String::new(),
             vaults: Vec::new(),
             tokens: Vec::new(),
             active_total: 0,
@@ -237,18 +263,19 @@ impl App {
             Mode::Normal => self.key_normal(k),
             Mode::Input(f) => self.key_input(f, k),
             Mode::Meta(m) => self.key_meta(m, k),
+            Mode::Invite(f) => self.key_invite(f, k),
             Mode::Confirm(c) => self.key_confirm(c, k),
             Mode::Show(s) => {
                 if matches!(k.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) {
                     // Dropping `s` zeroizes the token.
                     drop(s);
-                    self.set_ok("token hidden — it cannot be shown again");
+                    self.set_ok("secret hidden — it cannot be shown again");
                 } else {
                     let mut s = s;
                     if matches!(k.code, KeyCode::Char('c' | 'C'))
                         && !k.modifiers.contains(KeyModifiers::CONTROL)
                     {
-                        copy_to_clipboard(&s.token);
+                        copy_to_clipboard(s.code.as_deref().unwrap_or(&s.token));
                         s.copied = true;
                     }
                     self.mode = Mode::Show(s);
@@ -286,6 +313,15 @@ impl App {
                     vault,
                     label: String::new(),
                     field,
+                });
+            }
+            KeyCode::Char('i') => {
+                self.mode = Mode::Invite(InviteForm {
+                    url: self.public_url.clone(),
+                    app: String::new(),
+                    label: String::new(),
+                    field: InviteField::Url,
+                    error: None,
                 });
             }
             KeyCode::Char('a') => {
@@ -393,6 +429,7 @@ impl App {
                                 token: new.token,
                                 revoked: None,
                                 copied: false,
+                                code: None,
                             });
                         }
                         Err(e) => self.set_err(e.to_string()),
@@ -403,6 +440,81 @@ impl App {
             _ => {}
         }
         self.mode = Mode::Input(f);
+    }
+
+    fn key_invite(&mut self, mut f: InviteForm, k: KeyEvent) {
+        let next = |field| match field {
+            InviteField::Url => InviteField::App,
+            InviteField::App => InviteField::Label,
+            InviteField::Label => InviteField::Url,
+        };
+        let buf = match f.field {
+            InviteField::Url => &mut f.url,
+            InviteField::App => &mut f.app,
+            InviteField::Label => &mut f.label,
+        };
+        match k.code {
+            KeyCode::Esc => {
+                self.set_ok("cancelled");
+                return;
+            }
+            KeyCode::Tab | KeyCode::Down => f.field = next(f.field),
+            KeyCode::BackTab | KeyCode::Up => f.field = next(next(f.field)),
+            KeyCode::Backspace => {
+                buf.pop();
+            }
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => buf.clear(),
+            KeyCode::Char(c) => {
+                let ok = match f.field {
+                    InviteField::Url => !c.is_whitespace() && !c.is_control() && buf.len() < 200,
+                    InviteField::App => {
+                        (c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                            && buf.chars().count() < store::MAX_APP_LEN
+                    }
+                    InviteField::Label => {
+                        !c.is_control() && buf.chars().count() < store::MAX_NOTE_LEN
+                    }
+                };
+                if ok {
+                    buf.push(c);
+                }
+            }
+            KeyCode::Enter if f.field != InviteField::Label => f.field = next(f.field),
+            KeyCode::Enter => {
+                match self.mint_invite(&f) {
+                    Ok(shown) => self.mode = Mode::Show(shown),
+                    Err(e) => {
+                        f.error = Some(e);
+                        self.mode = Mode::Invite(f);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        f.error = None;
+        self.mode = Mode::Invite(f);
+    }
+
+    /// Validate the form, mint the vault + token and build the invite modal.
+    fn mint_invite(&mut self, f: &InviteForm) -> Result<Shown, String> {
+        let url = normalize_url(&f.url).map_err(|e| e.to_string())?;
+        let (vault_id, token, token_id) =
+            store::create_invite(&mut self.conn, Some(&f.app), Some(&f.label))
+                .map_err(|e| e.to_string())?;
+        let payload = InvitePayload::new(&url, &vault_id, &token, Some(&f.app), Some(&f.label))
+            .map_err(|e| e.to_string())?;
+        self.reload();
+        self.select_vault(&vault_id);
+        Ok(Shown {
+            code: Some(Zeroizing::new(payload.encode())),
+            token,
+            token_id,
+            vault_id,
+            label: f.label.trim().to_string(),
+            revoked: None,
+            copied: false,
+        })
     }
 
     fn key_meta(&mut self, mut m: MetaForm, k: KeyEvent) {
@@ -519,6 +631,7 @@ impl App {
                             token: new.token,
                             revoked: Some(revoked),
                             copied: false,
+                            code: None,
                         });
                     }
                     Err(e) => self.set_err(e.to_string()),
@@ -563,6 +676,7 @@ impl App {
             Mode::Normal => {}
             Mode::Input(form) => draw_form(f, form),
             Mode::Meta(m) => draw_meta(f, m),
+            Mode::Invite(i) => draw_invite_form(f, i),
             Mode::Confirm(c) => draw_confirm(f, c),
             Mode::Show(s) => draw_shown(f, s),
         }
@@ -581,7 +695,7 @@ impl App {
                 )),
             ]),
             Line::from(
-                "↑↓/jk move  Tab pane  n new token  a new vault+token  e edit app/note  r rotate  x revoke  d delete vault  R refresh  q quit"
+                "↑↓/jk move  Tab pane  n new token  a new vault+token  i new invite  e edit app/note  r rotate  x revoke  d delete vault  R refresh  q quit"
                     .dark_gray(),
             ),
         ];
@@ -843,6 +957,44 @@ fn draw_meta(f: &mut Frame<'_>, m: &MetaForm) {
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+fn draw_invite_form(f: &mut Frame<'_>, form: &InviteForm) {
+    let inner = popup(f, 90, 13, "New invite", Color::Cyan);
+    let field = |name: &str, val: &str, active: bool| {
+        let style = if active {
+            Style::new().fg(Color::Yellow).bold()
+        } else {
+            Style::new()
+        };
+        Line::from(vec![
+            Span::raw(format!("{name:<10}")),
+            Span::styled(format!("{val}{}", if active { "▏" } else { "" }), style),
+        ])
+    };
+    let mut lines = vec![
+        field("Server URL", &form.url, form.field == InviteField::Url),
+        field("App", &form.app, form.field == InviteField::App),
+        field("Label", &form.label, form.field == InviteField::Label),
+        Line::raw(""),
+        Line::from(
+            "URL: public https address of this server. App: rcontact, rvaultwiki, … (optional)."
+                .dark_gray(),
+        ),
+        Line::from("Label: who it is for, e.g. \"Brother\" (optional).".dark_gray()),
+        Line::from(
+            "Creates a NEW vault + token. Enter next/create  ·  Tab switch  ·  Esc cancel"
+                .dark_gray(),
+        ),
+    ];
+    if let Some(e) = &form.error {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            format!("✗ {e}"),
+            Style::new().fg(Color::Red),
+        )));
+    }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
 fn draw_confirm(f: &mut Frame<'_>, c: &Confirm) {
     let (title, lines) = match c {
         Confirm::Revoke { token_id, vault_id } => (
@@ -885,7 +1037,12 @@ fn draw_confirm(f: &mut Frame<'_>, c: &Confirm) {
 }
 
 fn draw_shown(f: &mut Frame<'_>, s: &Shown) {
-    let inner = popup(f, 84, 14, "New token — shown ONCE", Color::Green);
+    let invite = s.code.is_some();
+    let inner = if invite {
+        popup(f, 100, 20, "New invite code — shown ONCE", Color::Green)
+    } else {
+        popup(f, 84, 14, "New token — shown ONCE", Color::Green)
+    };
     let mut lines = Vec::new();
     if let Some(n) = s.revoked {
         lines.push(Line::raw(format!("Revoked {n} previous token(s).")));
@@ -901,31 +1058,49 @@ fn draw_shown(f: &mut Frame<'_>, s: &Shown) {
         }
     )));
     lines.push(Line::raw(""));
+    let secret = s.code.as_deref().unwrap_or(&s.token);
     lines.push(Line::from(Span::styled(
-        s.token.as_str().to_owned(),
+        secret.to_owned(),
         Style::new().fg(Color::Yellow).bold(),
     )));
     lines.push(Line::raw(""));
-    lines.push(Line::raw(
-        "Select and copy it now. Only its SHA-256 hash is stored —",
-    ));
-    lines.push(Line::raw(
-        "it can never be shown again. Enter it in the app → Settings → Sync.",
-    ));
+    if invite {
+        lines.push(Line::raw(
+            "Send this code to the person joining over a PRIVATE channel: it contains the",
+        ));
+        lines.push(Line::raw(
+            "vault's bearer token. It holds no password or encryption key — they set their",
+        ));
+        lines.push(Line::raw(
+            "own master password. Paste it into the app (Settings → Sync → Use invite code).",
+        ));
+        lines.push(Line::raw(
+            "Only the token's SHA-256 hash is stored: it can never be shown again.",
+        ));
+    } else {
+        lines.push(Line::raw(
+            "Select and copy it now. Only its SHA-256 hash is stored —",
+        ));
+        lines.push(Line::raw(
+            "it can never be shown again. Enter it in the app → Settings → Sync.",
+        ));
+    }
     lines.push(Line::raw("It is already active on the running server."));
     lines.push(Line::raw(""));
-    lines.push(Line::from(
-        "[c] Copy token to clipboard   [Esc/Enter] Close (clears it from the screen)".bold(),
-    ));
+    lines.push(Line::from(if invite {
+        "[c] Copy invite to clipboard   [Esc/Enter] Close (clears it from the screen)".bold()
+    } else {
+        "[c] Copy token to clipboard   [Esc/Enter] Close (clears it from the screen)".bold()
+    }));
     lines.push(if s.copied {
         Line::from(Span::styled(
             "Copied to clipboard (OSC 52) — paste it into the app, then press Esc/Enter",
             Style::new().fg(Color::Green),
         ))
     } else {
-        Line::from("Or select the token above with your mouse.".dark_gray())
+        Line::from("Or select the text above with your mouse.".dark_gray())
     });
-    f.render_widget(Paragraph::new(lines), inner);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 #[cfg(test)]
@@ -991,6 +1166,71 @@ mod tests {
         assert!(shot.contains("Copied to clipboard (OSC 52)"));
         assert!(shot.contains(&token), "token still on screen");
         app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn i_key_mints_invite_and_c_copies_code() {
+        let mut app = App::new(open_memory_db().unwrap(), "/tmp/x.sqlite".into());
+        app.public_url = "https://sync.example.com/".into();
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(screen(&mut app, 120, 30).contains("https://sync.example.com/"));
+        // URL pre-filled: Enter, then app, Enter, then label, Enter.
+        app.handle_key(key(KeyCode::Enter));
+        typ(&mut app, "rcontact");
+        app.handle_key(key(KeyCode::Enter));
+        typ(&mut app, "Brother");
+        app.handle_key(key(KeyCode::Enter));
+        let Mode::Show(s) = &app.mode else {
+            panic!("no invite modal")
+        };
+        let code = s.code.as_ref().expect("invite code").to_string();
+        let p = InvitePayload::decode(&code).unwrap();
+        assert_eq!(p.url, "https://sync.example.com");
+        assert_eq!(p.token, *s.token);
+        assert_eq!(p.app.as_deref(), Some("rcontact"));
+        assert_eq!(p.label.as_deref(), Some("Brother"));
+        assert_eq!(app.vaults.len(), 1);
+        assert_eq!(app.vaults[0].vault_id, p.vault_id);
+        assert_eq!(app.vaults[0].app, "rcontact");
+        assert_eq!(app.vaults[0].note, "Brother");
+        let shot = screen(&mut app, 140, 40);
+        assert!(shot.contains("New invite code"));
+        assert!(shot.contains("[c] Copy invite to clipboard"));
+        assert!(shot.contains("rvault-invite:v1:"));
+        assert!(!shot.contains("Copied to clipboard"));
+        app.handle_key(key(KeyCode::Char('c')));
+        let Mode::Show(s) = &app.mode else {
+            panic!("modal closed after c")
+        };
+        assert!(s.copied);
+        assert!(screen(&mut app, 140, 40).contains("Copied to clipboard (OSC 52)"));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn invite_form_rejects_bad_url_and_keeps_editing() {
+        let mut app = App::new(open_memory_db().unwrap(), "/tmp/x.sqlite".into());
+        app.handle_key(key(KeyCode::Char('i')));
+        // Empty URL (no RVAULT_SYNC_PUBLIC_URL): error, no vault created.
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Enter));
+        }
+        assert!(matches!(app.mode, Mode::Invite(_)));
+        assert!(screen(&mut app, 120, 30).contains("server URL is empty"));
+        assert!(app.vaults.is_empty());
+        // Fix it up: plain http:// to a public host is refused too.
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Tab));
+        typ(&mut app, "http://sync.example.com");
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Enter));
+        }
+        assert!(matches!(app.mode, Mode::Invite(_)));
+        assert!(app.vaults.is_empty());
+        app.handle_key(key(KeyCode::Esc));
         assert!(matches!(app.mode, Mode::Normal));
     }
 

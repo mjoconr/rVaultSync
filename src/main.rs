@@ -7,6 +7,7 @@
 //! # Administer over SSH (no web admin surface at all):
 //! sudo -u rvault-sync rvault-sync-server admin
 //! sudo -u rvault-sync rvault-sync-server token create <vault_id> --app rContact --label "Laptop"
+//! sudo -u rvault-sync rvault-sync-server invite create --url https://sync.example.com --app rcontact
 //! ```
 //! Put it behind HTTPS (Caddy / nginx / Tailscale) — see README.
 //!
@@ -54,6 +55,7 @@ const ENV_KEYS: &[&str] = &[
     "TOKEN_FILE",
     "MAX_CIPHERTEXT_MIB",
     "MAX_BODY_MIB",
+    "PUBLIC_URL",
 ];
 
 #[derive(Parser, Debug)]
@@ -126,6 +128,33 @@ enum Cmd {
     /// Manage per-vault Bearer tokens (stored only as SHA-256 hashes).
     #[command(subcommand)]
     Token(TokenCmd),
+    /// Create one-step invite codes (server URL + new vault + token in one string).
+    #[command(subcommand)]
+    Invite(InviteCmd),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum InviteCmd {
+    /// Mint a fresh vault and token and print an `rvault-invite:v1:…` code.
+    ///
+    /// The code contains the bearer token (never a password or encryption
+    /// key): send it over a private channel. The person joining pastes it into
+    /// the app, which adopts the vault and sets their own master password.
+    Create {
+        /// Public https URL of this server, e.g. https://sync.example.com
+        /// (default: RVAULT_SYNC_PUBLIC_URL).
+        #[arg(long, env = "RVAULT_SYNC_PUBLIC_URL")]
+        url: Option<String>,
+        /// App the vault is for, e.g. rcontact or rvaultwiki.
+        #[arg(long)]
+        app: Option<String>,
+        /// Who the invite is for, e.g. "Brother" (saved as the vault note and token label).
+        #[arg(long)]
+        label: Option<String>,
+        /// Print one JSON object (invite, url, vault_id, token_id, app, label) on stdout.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -236,6 +265,12 @@ fn admin_db(flag: Option<PathBuf>) -> PathBuf {
 
 /// The database path in an env file, honouring the same prefix priority.
 fn db_from_env_file(contents: &str) -> Option<PathBuf> {
+    setting_from_env_file(contents, "DB").map(PathBuf::from)
+}
+
+/// Setting `key` (e.g. `DB`, `PUBLIC_URL`) in an env file, honouring the
+/// `RVAULT_SYNC_` → `RCONTACT_SYNC_` → `RVAULTWIKI_SYNC_` priority.
+fn setting_from_env_file(contents: &str, key: &str) -> Option<String> {
     let get = |name: &str| {
         contents.lines().find_map(|l| {
             let l = l.trim();
@@ -247,7 +282,22 @@ fn db_from_env_file(contents: &str) -> Option<PathBuf> {
             Some(v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
         })
     };
-    env_with_fallback("DB", get).map(|(_, v)| PathBuf::from(v))
+    env_with_fallback(key, get).map(|(_, v)| v)
+}
+
+/// Public server URL for `invite create` / the TUI when `--url` and
+/// `RVAULT_SYNC_PUBLIC_URL` are unset: the setting in the first system env
+/// file that has it. Skipped when `--db` was given explicitly (that run is
+/// not describing the system service).
+fn public_url_fallback(explicit_db: bool) -> Option<String> {
+    if explicit_db {
+        return None;
+    }
+    SYSTEM_ENVS.iter().find_map(|env| {
+        std::fs::read_to_string(env)
+            .ok()
+            .and_then(|s| setting_from_env_file(&s, "PUBLIC_URL"))
+    })
 }
 
 fn main() -> ExitCode {
@@ -257,9 +307,20 @@ fn main() -> ExitCode {
         None => run_serve(cli.db, cli.serve),
         Some(Cmd::Serve(args)) => run_serve(cli.db, args),
         Some(Cmd::Admin) => {
+            let url = std::env::var("RVAULT_SYNC_PUBLIC_URL")
+                .ok()
+                .filter(|u| !u.is_empty())
+                .or_else(|| public_url_fallback(cli.db.is_some()));
             let db = admin_db(cli.db);
-            open_existing_db(&db)
-                .and_then(|conn| tui::run(conn, &db).map_err(|e| format!("terminal error: {e}")))
+            open_existing_db(&db).and_then(|conn| {
+                tui::run(conn, &db, url.unwrap_or_default())
+                    .map_err(|e| format!("terminal error: {e}"))
+            })
+        }
+        Some(Cmd::Invite(c)) => {
+            let url = public_url_fallback(cli.db.is_some());
+            let db = admin_db(cli.db);
+            open_existing_db(&db).and_then(|mut conn| cli::invite(&mut conn, c, url))
         }
         Some(Cmd::Vault(c)) => {
             let db = admin_db(cli.db);
@@ -490,6 +551,17 @@ mod tests {
             Some(PathBuf::from("/new"))
         );
         assert_eq!(db_from_env_file("RVAULT_SYNC_TOKEN=abc\n"), None);
+        assert_eq!(
+            setting_from_env_file(
+                "RCONTACT_SYNC_PUBLIC_URL=https://old.example\nRVAULT_SYNC_PUBLIC_URL=\"https://sync.example\"\n",
+                "PUBLIC_URL"
+            ),
+            Some("https://sync.example".into())
+        );
+        assert_eq!(
+            setting_from_env_file("RVAULT_SYNC_DB=/x\n", "PUBLIC_URL"),
+            None
+        );
         assert_eq!(db_from_env_file("RVAULT_SYNC_DBX=/nope\n"), None);
     }
 

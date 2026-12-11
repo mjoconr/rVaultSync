@@ -34,6 +34,7 @@ interactive terminal UI.
 - [Configuration](#configuration)
 - [CLI reference](#cli-reference)
 - [Admin TUI](#admin-tui)
+- [Inviting a remote user (one-step invite codes)](#inviting-a-remote-user-one-step-invite-codes)
 - [Proxmox LXC + Caddy setup](#proxmox-lxc--caddy-setup)
 - [Automatic updates](#automatic-updates)
 - [Upgrading in place from rcontact-sync-server](#upgrading-in-place-from-rcontact-sync-server)
@@ -52,7 +53,7 @@ cargo build --release
     token create example-vault --app rContact --label "Laptop"
 
 curl -s http://127.0.0.1:8787/health
-# {"status":"ok","service":"rvault-sync-server","version":"0.2.0"}
+# {"status":"ok","service":"rvault-sync-server","version":"0.3.0"}
 curl -s -H "Authorization: Bearer <token>" \
     "http://127.0.0.1:8787/v1/vaults/example-vault/pull?since=0"
 # {"envelopes":[],"latest_seq":0,"has_more":false}
@@ -138,6 +139,7 @@ empty), so existing environment files keep working.
 | `--token` | `RVAULT_SYNC_TOKEN` | – | Optional legacy token valid for **all** vaults (≥ 16 chars) |
 | `--token-file` | `RVAULT_SYNC_TOKEN_FILE` | – | File whose first line is such a token |
 | `--vault-tokens` | `RVAULT_SYNC_TOKENS` | – | Optional legacy per-vault tokens `vault_id=token,…` |
+| `invite create --url` | `RVAULT_SYNC_PUBLIC_URL` | – | Public `https://` address of this server, put into invite codes (see [Inviting a remote user](#inviting-a-remote-user-one-step-invite-codes)). Only the admin commands read it; the server itself ignores it |
 
 Per-vault **database tokens** (below) are the recommended way to grant access;
 env/flag tokens need a restart to change and work alongside them. Set
@@ -168,6 +170,8 @@ $S token create <vault_id> --label "Laptop" [--app rContact] [--note "Family"]
 $S token list [--vault <vault_id>]          # never shows token values
 $S token rotate <vault_id> [--label …]      # revoke all active + issue one new
 $S token revoke <token_id>
+
+$S invite create [--url https://sync.example.com] [--app rcontact] [--label "Brother"] [--json]
 ```
 
 `token create` / `token rotate` print the new token **once** on stdout (all
@@ -184,16 +188,63 @@ sync, active tokens and note — and the selected vault's tokens.
 |---|---|
 | `↑↓` / `jk` | Move · `Tab` switches pane |
 | `a` | New vault + token · `n` new token for the selected vault |
+| `i` | New [invite code](#inviting-a-remote-user-one-step-invite-codes): fresh vault + token, shown as one string |
 | `e` | Edit the selected vault's app tag and note |
 | `r` | Rotate (revoke all + issue one, with confirmation) |
 | `x` | Revoke the selected token (token pane, with confirmation) |
 | `d` | Purge the vault — type `delete` to confirm |
-| `c` | (on a new token) copy it to your local clipboard via OSC 52 |
+| `c` | (on a new token or invite) copy it to your local clipboard via OSC 52 |
 | `R` / `q` | Refresh / quit |
 
 New tokens are shown once and wiped from memory when the popup closes. The TUI
 reads the same database as the running server, so every change applies to the
 next request. The terminal is always restored, even on panic.
+
+## Inviting a remote user (one-step invite codes)
+
+Joining someone to a vault normally means swapping a vault id one way and a
+token the other. An **invite code** does it in one message: the server mints a
+fresh vault and a token bound to it and wraps them, with the server URL, into
+a single string:
+
+```text
+rvault-invite:v1:eyJ2IjoxLCJ1cmwiOiJodHRwczovL3N5bmMuZXhhbXBsZS5jb20iLC…
+```
+
+The person joining installs the app, sets **their own master password**,
+imports their data and pastes the code (rContact: Settings → Sync → Use invite
+code). The app adopts the invite's vault id, saves the URL and token, and
+uploads their encrypted records.
+
+```bash
+# URL once per server, in /etc/rvault-sync/sync.env (chmod 600):
+#   RVAULT_SYNC_PUBLIC_URL=https://sync.example.com
+S="sudo -u rvault-sync rvault-sync-server"
+$S invite create --app rcontact --label "Brother"
+$S invite create --url https://sync.example.com --app rvaultwiki --json
+```
+
+- `--url` falls back to `RVAULT_SYNC_PUBLIC_URL` (also read from
+  `/etc/rvault-sync/sync.env` and the legacy `/etc/rcontact/sync.env` /
+  `/etc/rvaultwiki/sync.env` when `--db` isn't given). With neither, the
+  command fails and tells you to pass `--url https://…`. URLs must be
+  `https://` (`http://` only for `localhost` / `127.0.0.1`); a trailing `/` is dropped.
+- `--app` (e.g. `rcontact`, `rvaultwiki`) tags the vault; `--label` becomes the
+  vault note and the token label. Both are optional and omitted from the code
+  when empty.
+- The code alone goes to **stdout** (`--json` prints one object with `invite`,
+  `url`, `vault_id`, `token_id`, `app`, `label`); guidance goes to stderr.
+- In the TUI press **`i`**: confirm the URL (pre-filled from
+  `RVAULT_SYNC_PUBLIC_URL`), optionally set app and label, and the code opens
+  in a one-time popup where **`c`** copies it to your clipboard (OSC 52, also
+  through tmux).
+- The token works immediately; revoke it any time with `token revoke <token_id>`.
+
+**Format.** `rvault-invite:v1:` + URL-safe base64 (no padding) of compact JSON
+`{"v":1,"url":…,"vault_id":…,"token":…,"app":…,"label":…}`. It never contains a
+password or encryption key, so the server and the invite stay zero-knowledge.
+It **does** contain the bearer token, so treat it like a password: send it over
+a private channel. Anyone holding it can sync that vault's (encrypted) data.
 
 ## Proxmox LXC + Caddy setup
 

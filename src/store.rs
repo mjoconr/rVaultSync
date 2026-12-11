@@ -215,6 +215,51 @@ pub fn create_token(conn: &Connection, vault_id: &str, label: &str) -> AdminResu
     insert_token(conn, vault_id, label)
 }
 
+/// A random RFC 4122 version-4 UUID from the OS CSPRNG.
+fn uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = to_hex(&b);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+/// Mint everything an invite needs: a fresh random `vault_id` and a token
+/// bound to it (same generator and SHA-256-hashed storage as `token create`).
+/// `app` / `label` are saved as the vault's app tag and note (and `label` as
+/// the token label) when given. Returns `(vault_id, plaintext_token, token_id)`;
+/// the plaintext is the only copy. Atomic: a bad `app` / `label` leaves nothing behind.
+pub fn create_invite(
+    conn: &mut Connection,
+    app: Option<&str>,
+    label: Option<&str>,
+) -> AdminResult<(String, Zeroizing<String>, String)> {
+    let app = app.map(str::trim).filter(|s| !s.is_empty());
+    let label = label.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(a) = app {
+        clean_app(a)?;
+    }
+    if let Some(l) = label {
+        clean_note(l)?;
+    }
+    let vault_id = uuid_v4();
+    let tx = conn.transaction()?;
+    let new = insert_token(&tx, &vault_id, label.unwrap_or(""))?;
+    if app.is_some() || label.is_some() {
+        set_vault_meta(&tx, &vault_id, app, label)?;
+    }
+    tx.commit()?;
+    Ok((vault_id, new.token, new.info.id))
+}
+
 /// Revoke every active token for `vault_id` and issue a fresh one, atomically.
 /// With no label, the newest previous token's label is reused.
 pub fn rotate_token(
@@ -564,6 +609,41 @@ mod tests {
         assert!(stored.contains(&to_hex(&token_digest(&a.token))));
         assert!(format!("{a:?}").contains("redacted"));
         assert!(!format!("{a:?}").contains(&*a.token));
+    }
+
+    #[test]
+    fn invites_mint_uuid_vault_and_bound_hashed_token() {
+        let mut conn = open_memory_db().unwrap();
+        let (vault, token, id) =
+            create_invite(&mut conn, Some(" rcontact "), Some("Brother")).unwrap();
+        // RFC 4122 v4 layout.
+        let parts: Vec<_> = vault.split('-').map(str::len).collect();
+        assert_eq!(parts, [8, 4, 4, 4, 12]);
+        assert_eq!(&vault[14..15], "4");
+        assert!(matches!(&vault[19..20], "8" | "9" | "a" | "b"));
+        assert!(valid_id(&vault));
+        assert_eq!(token.len(), 64);
+        let d = token_digest(&token);
+        assert!(db_token_allows(&conn, &vault, &d).unwrap());
+        assert!(!db_token_allows(&conn, "other", &d).unwrap());
+        let t = get_token(&conn, &id).unwrap().unwrap();
+        assert_eq!(
+            (t.vault_id.as_str(), t.label.as_str()),
+            (vault.as_str(), "Brother")
+        );
+        assert_eq!(
+            get_vault_meta(&conn, &vault).unwrap(),
+            ("rcontact".into(), "Brother".into())
+        );
+        let (v2, t2, _) = create_invite(&mut conn, None, None).unwrap();
+        assert_ne!(v2, vault);
+        assert_ne!(*t2, *token);
+        assert_eq!(get_vault_meta(&conn, &v2).unwrap(), Default::default());
+        // Bad metadata leaves nothing behind.
+        let before = active_token_count(&conn).unwrap();
+        assert!(create_invite(&mut conn, Some("bad app!"), None).is_err());
+        assert!(create_invite(&mut conn, None, Some("bad\nlabel")).is_err());
+        assert_eq!(active_token_count(&conn).unwrap(), before);
     }
 
     #[test]

@@ -23,6 +23,8 @@ Environment=RVAULT_SYNC_DB=/var/lib/rvault-sync/sync.sqlite
 Environment=RVAULT_SYNC_BIND=127.0.0.1:8787
 # Optional overrides: RVAULT_SYNC_BIND, RVAULT_SYNC_MAX_CIPHERTEXT_MIB,
 # RVAULT_SYNC_MAX_BODY_MIB, legacy RVAULT_SYNC_TOKENS / RVAULT_SYNC_TOKEN(_FILE).
+# RVAULT_SYNC_PUBLIC_URL=https://sync.example.com is the address `invite create` and the
+# admin TUI's `i` key put into invite codes (read by the admin commands only).
 # Per-vault tokens: `sudo -u rvault-sync rvault-sync-server admin` — no restart needed.
 EnvironmentFile=-/etc/rvault-sync/sync.env
 ExecStart=/usr/local/bin/rvault-sync-server serve

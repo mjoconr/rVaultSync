@@ -4,9 +4,10 @@
 //! stderr, so `token create <vault> 2>/dev/null` yields just the token.
 
 use rusqlite::Connection;
+use rvault_sync_server::invite::InvitePayload;
 use rvault_sync_server::store::{self, fmt_bytes, fmt_ts, NewToken};
 
-use crate::{TokenCmd, VaultCmd};
+use crate::{InviteCmd, TokenCmd, VaultCmd};
 
 fn opt_ts(t: Option<i64>) -> String {
     t.map_or_else(|| "-".into(), fmt_ts)
@@ -155,6 +156,67 @@ pub fn token(conn: &mut Connection, cmd: TokenCmd) -> Result<(), String> {
                 "revoked token {} for vault {} — rejected from the next request on",
                 t.id, t.vault_id
             );
+            Ok(())
+        }
+    }
+}
+
+/// `invite create`: mint a vault + token and print the one-line invite code on
+/// stdout (everything else on stderr). `fallback_url` is the public URL from
+/// `RVAULT_SYNC_PUBLIC_URL`'s env-file equivalent when `--url` is absent.
+pub fn invite(
+    conn: &mut Connection,
+    cmd: InviteCmd,
+    fallback_url: Option<String>,
+) -> Result<(), String> {
+    match cmd {
+        InviteCmd::Create {
+            url,
+            app,
+            label,
+            json,
+        } => {
+            let url = url
+                .filter(|u| !u.trim().is_empty())
+                .or(fallback_url)
+                .ok_or_else(|| {
+                    "no server URL: pass --url https://sync.example.com \
+                     or set RVAULT_SYNC_PUBLIC_URL"
+                        .to_string()
+                })?;
+            // Validate everything before minting so a typo leaves no stray token.
+            let url = rvault_sync_server::invite::normalize_url(&url).map_err(|e| e.to_string())?;
+            let (vault_id, token, token_id) =
+                store::create_invite(conn, app.as_deref(), label.as_deref())
+                    .map_err(|e| e.to_string())?;
+            let payload =
+                InvitePayload::new(&url, &vault_id, &token, app.as_deref(), label.as_deref())
+                    .map_err(|e| e.to_string())?;
+            let code = payload.encode();
+            if json {
+                let out = serde_json::json!({
+                    "invite": code,
+                    "url": payload.url,
+                    "vault_id": vault_id,
+                    "token_id": token_id,
+                    "app": payload.app,
+                    "label": payload.label,
+                });
+                println!("{out}");
+            } else {
+                eprintln!("New invite for vault {vault_id}:");
+                eprintln!("  server   {}", payload.url);
+                eprintln!("  token id {token_id}");
+                eprintln!("  app      {}", payload.app.as_deref().unwrap_or("-"));
+                eprintln!("  label    {}\n", payload.label.as_deref().unwrap_or("-"));
+                println!("{code}");
+                eprintln!(
+                    "\nThis invite contains the vault's bearer token, shown only here: send it \
+                     over a private channel.\nIt never contains a password or encryption key — \
+                     the person joining sets their own master password.\n\
+                     Revoke it any time with: rvault-sync-server token revoke {token_id}"
+                );
+            }
             Ok(())
         }
     }
