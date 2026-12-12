@@ -54,7 +54,7 @@ jobs:
           - target: x86_64-apple-darwin
             os: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -141,7 +141,7 @@ jobs:
           cp -r deploy "dist/$name/"
           "dist/$name/rvault-sync-server" --version
           COPYFILE_DISABLE=1 tar -C dist -czf "dist/$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rvault-sync-server-${{ matrix.target }}
           path: dist/rvault-sync-server-${{ matrix.target }}.tar.gz
@@ -156,7 +156,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -166,7 +166,7 @@ jobs:
           sha256sum rvault-sync-server-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: dist/rvault-sync-server-*.tar.gz
       - name: Create release
