@@ -25,17 +25,21 @@
 #   1. Picks the Apple Silicon (aarch64-apple-darwin) or Intel (x86_64-apple-darwin) build.
 #   2. Downloads rvault-sync-server-<target>.tar.gz + SHA256SUMS from the GitHub
 #      release and checks the SHA-256 checksum.
-#   3. Installs rvault-sync-server and the rvault-sync helper into the prefix.
-#   4. Creates ~/Library/Application Support/rvault-sync (0700) with a starter
+#   3. Verifies the code signature (fail-closed): codesign --verify --strict must
+#      pass and the binary must be signed by a "Developer ID Application"
+#      certificate with Team ID D4M4UVCKA6, otherwise nothing is installed.
+#   4. Installs rvault-sync-server and the rvault-sync helper into the prefix.
+#   5. Creates ~/Library/Application Support/rvault-sync (0700) with a starter
 #      sync.env (never overwritten once it exists) and ~/Library/Logs.
-#   5. Writes ~/Library/LaunchAgents/io.github.mjoconr.rvault-sync-server.plist
+#   6. Writes ~/Library/LaunchAgents/io.github.mjoconr.rvault-sync-server.plist
 #      and (re)loads it, so the server starts at login and restarts if it stops.
-#   6. Checks http://127.0.0.1:<port>/health; on an update that fails the check
+#   7. Checks http://127.0.0.1:<port>/health; on an update that fails the check
 #      it rolls back to the previous binary.
 #
 # Environment overrides (mainly for testing): RVAULT_SYNC_MAC_REPO,
 #   RVAULT_SYNC_MAC_API_URL, RVAULT_SYNC_MAC_PREFIX, RVAULT_SYNC_MAC_DATA_DIR,
 #   RVAULT_SYNC_MAC_LOG_DIR, RVAULT_SYNC_MAC_LAUNCH_AGENTS, RVAULT_SYNC_MAC_NO_LAUNCHD=1.
+#   RVAULT_SYNC_ALLOW_UNSIGNED=1 skips the signature check (only for a local build you trust).
 set -euo pipefail
 
 REPO="${RVAULT_SYNC_MAC_REPO:-mjoconr/rVaultSync}"
@@ -67,7 +71,7 @@ PASS_ARGS=()
 log() { echo "rvault-sync: $*"; }
 die() { echo "rvault-sync: ERROR: $*" >&2; exit 1; }
 
-usage() { sed -n '2,37p' "$0" 2>/dev/null || echo "see deploy/macos/install.sh"; }
+usage() { sed -n '2,/^set -/{/^set -/!p;}' "$0" 2>/dev/null || echo "see deploy/macos/install.sh"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -292,6 +296,29 @@ EOF
   esac
 }
 
+EXPECTED_TEAM_ID="D4M4UVCKA6"
+
+# Fail closed unless the binary is validly signed by a Developer ID Application
+# certificate belonging to EXPECTED_TEAM_ID. codesign -dv writes to stderr.
+verify_signature() {
+  local bin="$1" info authority team
+  command -v codesign >/dev/null 2>&1 \
+    || die "codesign not found, cannot verify the signature of the download (refusing to install)"
+  codesign --verify --strict "$bin" >/dev/null 2>&1 \
+    || die "code signature of the downloaded binary is invalid or missing (refusing to install)"
+  info="$(codesign -dv --verbose=4 "$bin" 2>&1)" \
+    || die "could not read the code signature of the downloaded binary (refusing to install)"
+  authority="$(printf '%s\n' "$info" | sed -n '/^Authority=/{s///p;q;}')"
+  team="$(printf '%s\n' "$info" | sed -n '/^TeamIdentifier=/{s///p;q;}')"
+  case "$authority" in
+    "Developer ID Application: "*) ;;
+    *) die "binary is not signed by a Developer ID Application certificate (got: ${authority:-none}); refusing to install" ;;
+  esac
+  [ "$team" = "$EXPECTED_TEAM_ID" ] \
+    || die "binary is signed by Team ID ${team:-none}, expected $EXPECTED_TEAM_ID; refusing to install"
+  log "code signature OK: $authority"
+}
+
 cmd_install() {
   local tool
   for tool in curl tar shasum plutil launchctl uname mktemp; do
@@ -349,8 +376,10 @@ cmd_install() {
   helper_src="$(find "$work/x" -type f -path '*/deploy/macos/install.sh' | head -1)"
   got="$("$new" --version 2>/dev/null | awk '{print $NF}' || true)"
   [ -n "$got" ] || die "downloaded binary does not run on this Mac"
-  if command -v codesign >/dev/null 2>&1 && codesign --verify --strict "$new" 2>/dev/null; then
-    log "code signature: $(codesign -dv "$new" 2>&1 | sed -n 's/^Authority=//p' | head -1)"
+  if [ "${RVAULT_SYNC_ALLOW_UNSIGNED:-0}" = "1" ]; then
+    log "WARNING: RVAULT_SYNC_ALLOW_UNSIGNED=1 — skipping the code-signature check"
+  else
+    verify_signature "$new"
   fi
 
   local current="" upgrading=0

@@ -222,7 +222,7 @@ pub fn open_memory_db() -> rusqlite::Result<Connection> {
 fn init_db(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
-         PRAGMA synchronous=NORMAL;
+         PRAGMA synchronous=FULL;
          CREATE TABLE IF NOT EXISTS envelopes (
              seq INTEGER PRIMARY KEY AUTOINCREMENT,
              vault_id TEXT NOT NULL,
@@ -647,6 +647,22 @@ mod tests {
         assert!(!auth.allows("v2", "v1-token-0123456789"));
         assert!(!auth.allows("v1", "v1-token-012345678"));
         assert!(!auth.allows("v1", ""));
+    }
+
+    #[test]
+    fn init_db_uses_wal_with_full_synchronous() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("durable.sqlite")).unwrap();
+        init_db(&conn).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+        // 2 = FULL: fsync the WAL on every commit so an acknowledged write survives power loss.
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 2);
     }
 
     #[test]

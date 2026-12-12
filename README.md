@@ -54,7 +54,7 @@ cargo build --release
     token create example-vault --app rContact --label "Laptop"
 
 curl -s http://127.0.0.1:8787/health
-# {"status":"ok","service":"rvault-sync-server","version":"0.3.1"}
+# {"status":"ok","service":"rvault-sync-server","version":"0.3.2"}
 curl -s -H "Authorization: Bearer <token>" \
     "http://127.0.0.1:8787/v1/vaults/example-vault/pull?since=0"
 # {"envelopes":[],"latest_seq":0,"has_more":false}
@@ -301,7 +301,11 @@ Each release ships Developer ID **signed and notarized** `rvault-sync-server`
 builds for Apple Silicon (`aarch64-apple-darwin`) and Intel
 (`x86_64-apple-darwin`). [`deploy/macos/install.sh`](deploy/macos/install.sh)
 installs the server as a per-user **launchd** agent, so it starts at login and
-restarts if it stops — no `sudo` needed.
+restarts if it stops — no `sudo` needed. The installer is fail-closed: before
+installing it requires `codesign --verify --strict` to pass and the binary to be
+signed by a `Developer ID Application` certificate with Team ID `D4M4UVCKA6`;
+anything else aborts the install. (For a locally built tarball you trust, set
+`RVAULT_SYNC_ALLOW_UNSIGNED=1` to skip this check.)
 
 **Install (or update — safe to re-run):**
 
@@ -349,9 +353,11 @@ cd rvault-sync-server-aarch64-apple-darwin
 
 [`deploy/update.sh`](deploy/update.sh) checks the latest published release of
 `mjoconr/rVaultSync`, downloads the tarball for this machine's architecture
-plus `SHA256SUMS`, verifies the checksum (and optionally the signed GitHub
-build-provenance attestation with `RVAULT_SYNC_UPDATE_ATTESTATION=1` when `gh`
-is installed), checks the new binary runs and reports the expected version,
+plus `SHA256SUMS`, verifies the checksum **and** the signed GitHub
+build-provenance attestation (`gh attestation verify`; the GitHub CLI `gh` is
+required and the check is fail-closed: a missing `gh` or a failed verification
+aborts the update without installing anything — sign `gh` in with
+`gh auth login` or provide `GH_TOKEN` for unattended runs), checks the new binary runs and reports the expected version,
 swaps it in atomically, restarts the service and checks `/health` —
 **rolling back automatically** if the check fails.
 
