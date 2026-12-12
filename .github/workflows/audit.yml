@@ -1,0 +1,26 @@
+name: Dependency audit
+
+# Weekly dependency audit (Ubuntu only, so the weekly run stays cheap; the
+# full build matrix in ci.yml is not triggered on a schedule). ci.yml runs
+# cargo audit on every push to main and every pull request.
+on:
+  schedule:
+    # Mondays 03:00 UTC
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-audit:
+    name: cargo audit
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: cargo audit
+        run: cargo audit
