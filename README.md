@@ -54,7 +54,7 @@ cargo build --release
     token create example-vault --app rContact --label "Laptop"
 
 curl -s http://127.0.0.1:8787/health
-# {"status":"ok","service":"rvault-sync-server","version":"0.3.0"}
+# {"status":"ok","service":"rvault-sync-server","version":"0.3.1"}
 curl -s -H "Authorization: Bearer <token>" \
     "http://127.0.0.1:8787/v1/vaults/example-vault/pull?since=0"
 # {"envelopes":[],"latest_seq":0,"has_more":false}
