@@ -45,8 +45,8 @@ jobs:
         run: cargo audit
 
   shell:
-    name: shellcheck deploy/update.sh
+    name: shellcheck deploy scripts
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck deploy/update.sh
+      - run: shellcheck deploy/update.sh deploy/macos/install.sh deploy/macos/uninstall.sh

@@ -4,11 +4,19 @@ name: Release
 # workflow by hand. It publishes a GitHub Release containing:
 #   * rvault-sync-server-x86_64-unknown-linux-gnu.tar.gz
 #   * rvault-sync-server-aarch64-unknown-linux-gnu.tar.gz
-#   * SHA256SUMS (checked by deploy/update.sh)
+#   * rvault-sync-server-aarch64-apple-darwin.tar.gz  (macOS Apple Silicon)
+#   * rvault-sync-server-x86_64-apple-darwin.tar.gz   (macOS Intel)
+#   * SHA256SUMS (checked by deploy/update.sh and deploy/macos/install.sh)
+# The macOS binaries are signed with the Developer ID Application certificate
+# and notarized by Apple when these repository secrets are set (the same names
+# rContact uses): APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD,
+# APPLE_SIGNING_IDENTITY, APPLE_API_KEY, APPLE_API_ISSUER, APPLE_API_KEY_P8.
 # plus a signed build-provenance attestation for every tarball
 # (verify with `gh attestation verify <file> --repo mjoconr/rVaultSync`).
 # The release is created only after every asset is built, so
 # releases/latest and deploy/update.sh never see a half-uploaded release.
+# If the Apple secrets are missing, the macOS builds are published unsigned
+# (with a warning) so the Linux release is never blocked.
 
 on:
   push:
@@ -41,6 +49,10 @@ jobs:
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -59,6 +71,66 @@ jobs:
         run: cargo test --locked --release
       - name: Build
         run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Sign and notarize (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/rvault-sync-server"
+          if [ -z "$APPLE_CERTIFICATE" ] || [ -z "$APPLE_SIGNING_IDENTITY" ]; then
+            echo "::warning::APPLE_CERTIFICATE / APPLE_SIGNING_IDENTITY not set - macOS binary will be unsigned."
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          P12="$RUNNER_TEMP/developer-id.p12"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$P12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$P12" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -f pkcs12 -A -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$P12"
+          echo "MAC_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+
+          codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" \
+            --sign "$APPLE_SIGNING_IDENTITY" "$BIN"
+          codesign --verify --strict --verbose=2 "$BIN"
+          codesign -dvv "$BIN" 2>&1 | grep -E '^(Authority|TeamIdentifier)' || true
+
+          if [ -z "$APPLE_API_KEY" ] || [ -z "$APPLE_API_ISSUER" ] || [ -z "$APPLE_API_KEY_P8" ]; then
+            echo "::warning::App Store Connect API key secrets not set - signed macOS binary will not be notarized."
+            exit 0
+          fi
+          KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          ZIP="$RUNNER_TEMP/rvault-sync-server-notarize.zip"
+          ditto -c -k --keepParent "$BIN" "$ZIP"
+          # A bare Mach-O binary cannot be stapled; notarization registers the
+          # ticket with Apple, and Gatekeeper looks it up online.
+          xcrun notarytool submit "$ZIP" --key "$KEY_PATH" --key-id "$APPLE_API_KEY" \
+            --issuer "$APPLE_API_ISSUER" --wait --timeout 30m
+          rm -f "$KEY_PATH" "$ZIP"
+
+      - name: Clean up signing keychain (macOS)
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/developer-id.p12"
+          if [ -n "${MAC_KEYCHAIN:-}" ]; then security delete-keychain "$MAC_KEYCHAIN" || true; fi
+
       - name: Package
         run: |
           set -euo pipefail
@@ -68,7 +140,7 @@ jobs:
           cp LICENSE README.md "dist/$name/"
           cp -r deploy "dist/$name/"
           "dist/$name/rvault-sync-server" --version
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/$name.tar.gz" "$name"
       - uses: actions/upload-artifact@v4
         with:
           name: rvault-sync-server-${{ matrix.target }}
@@ -106,4 +178,4 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "rvault-sync-server $RELEASE_TAG" \
-            --notes "Linux x86_64 and aarch64 builds of rvault-sync-server. Verify with SHA256SUMS (deploy/update.sh does this automatically) or \`gh attestation verify <tarball> --repo $GITHUB_REPOSITORY\`."
+            --notes "Linux (x86_64, aarch64) and macOS (Apple Silicon, Intel; Developer ID signed and notarized) builds of rvault-sync-server. macOS: see the macOS section of the README (deploy/macos/install.sh). Verify with SHA256SUMS (deploy/update.sh does this automatically) or \`gh attestation verify <tarball> --repo $GITHUB_REPOSITORY\`."

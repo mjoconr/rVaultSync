@@ -36,6 +36,7 @@ interactive terminal UI.
 - [Admin TUI](#admin-tui)
 - [Inviting a remote user (one-step invite codes)](#inviting-a-remote-user-one-step-invite-codes)
 - [Proxmox LXC + Caddy setup](#proxmox-lxc--caddy-setup)
+- [macOS](#macos)
 - [Automatic updates](#automatic-updates)
 - [Upgrading in place from rcontact-sync-server](#upgrading-in-place-from-rcontact-sync-server)
 - [Security notes](#security-notes)
@@ -294,6 +295,56 @@ One instance can serve every app. If you prefer separate instances per domain,
 run additional units with their own `--db`/`--bind` and add a Caddy block per
 domain.
 
+## macOS
+
+Each release ships Developer ID **signed and notarized** `rvault-sync-server`
+builds for Apple Silicon (`aarch64-apple-darwin`) and Intel
+(`x86_64-apple-darwin`). [`deploy/macos/install.sh`](deploy/macos/install.sh)
+installs the server as a per-user **launchd** agent, so it starts at login and
+restarts if it stops — no `sudo` needed.
+
+**Install (or update — safe to re-run):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mjoconr/rVaultSync/main/deploy/macos/install.sh | bash
+# or, from a downloaded release tarball:
+bash deploy/macos/install.sh
+```
+
+The installer picks the right build, checks its SHA-256 against `SHA256SUMS`,
+installs `rvault-sync-server` and a `rvault-sync` helper into `~/.local/bin`,
+creates `~/Library/Application Support/rvault-sync/` (`0700`) with a starter
+`sync.env` (kept as-is on updates) and the database, and loads
+`~/Library/LaunchAgents/io.github.mjoconr.rvault-sync-server.plist`. If an
+update fails its `/health` check it rolls back to the previous binary.
+
+**Run it, check it, manage it:**
+
+```bash
+rvault-sync status                 # version, launchd state, /health
+rvault-sync logs                   # ~/Library/Logs/rvault-sync-server.log (-f to follow)
+rvault-sync restart                # after editing ~/Library/Application Support/rvault-sync/sync.env
+rvault-sync stop                   # stays stopped until: rvault-sync start (or next login)
+rvault-sync update                 # latest release, checksum-verified
+rvault-sync vault list             # admin commands use the database in sync.env
+rvault-sync token create <vault_id> --app rContact --label "Laptop"
+rvault-sync admin                  # interactive TUI
+rvault-sync uninstall              # removes agent + binaries, keeps the database (--purge deletes it)
+```
+
+(`~/.local/bin/rvault-sync …`, or `deploy/macos/uninstall.sh`, if it is not on
+your `PATH`.) The server listens on `127.0.0.1:8787` by default, which is fine
+for apps on the same Mac; change `RVAULT_SYNC_BIND` in `sync.env` to reach it
+from other devices on your LAN or Tailscale, or put a TLS proxy in front.
+
+**Foreground, for a quick test** (no install, Ctrl-C stops it):
+
+```bash
+tar xzf rvault-sync-server-aarch64-apple-darwin.tar.gz   # or …-x86_64-apple-darwin
+cd rvault-sync-server-aarch64-apple-darwin
+./rvault-sync-server --db ./sync.sqlite --bind 127.0.0.1:8787
+```
+
 ## Automatic updates
 
 [`deploy/update.sh`](deploy/update.sh) checks the latest published release of
@@ -386,8 +437,9 @@ cargo audit
 
 Releases: bump `version` in `Cargo.toml`, commit, then
 `git tag v0.1.0 && git push --tags`. [`release.yml`](.github/workflows/release.yml)
-builds `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` tarballs on
-native runners, writes `SHA256SUMS`, attests build provenance and publishes the
+builds `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and the
+Developer ID signed + notarized `aarch64-apple-darwin` / `x86_64-apple-darwin`
+macOS tarballs on native runners, writes `SHA256SUMS`, attests build provenance and publishes the
 release.
 
 ## License
