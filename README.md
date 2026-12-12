@@ -304,8 +304,7 @@ installs the server as a per-user **launchd** agent, so it starts at login and
 restarts if it stops — no `sudo` needed. The installer is fail-closed: before
 installing it requires `codesign --verify --strict` to pass and the binary to be
 signed by a `Developer ID Application` certificate with Team ID `D4M4UVCKA6`;
-anything else aborts the install. (For a locally built tarball you trust, set
-`RVAULT_SYNC_ALLOW_UNSIGNED=1` to skip this check.)
+anything else aborts the install.
 
 **Install (or update — safe to re-run):**
 

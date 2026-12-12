@@ -39,7 +39,6 @@
 # Environment overrides (mainly for testing): RVAULT_SYNC_MAC_REPO,
 #   RVAULT_SYNC_MAC_API_URL, RVAULT_SYNC_MAC_PREFIX, RVAULT_SYNC_MAC_DATA_DIR,
 #   RVAULT_SYNC_MAC_LOG_DIR, RVAULT_SYNC_MAC_LAUNCH_AGENTS, RVAULT_SYNC_MAC_NO_LAUNCHD=1.
-#   RVAULT_SYNC_ALLOW_UNSIGNED=1 skips the signature check (only for a local build you trust).
 set -euo pipefail
 
 REPO="${RVAULT_SYNC_MAC_REPO:-mjoconr/rVaultSync}"
@@ -376,11 +375,7 @@ cmd_install() {
   helper_src="$(find "$work/x" -type f -path '*/deploy/macos/install.sh' | head -1)"
   got="$("$new" --version 2>/dev/null | awk '{print $NF}' || true)"
   [ -n "$got" ] || die "downloaded binary does not run on this Mac"
-  if [ "${RVAULT_SYNC_ALLOW_UNSIGNED:-0}" = "1" ]; then
-    log "WARNING: RVAULT_SYNC_ALLOW_UNSIGNED=1 — skipping the code-signature check"
-  else
-    verify_signature "$new"
-  fi
+  verify_signature "$new"
 
   local current="" upgrading=0
   [ -x "$SERVER" ] && current="$("$SERVER" --version 2>/dev/null | awk '{print $NF}' || true)"
