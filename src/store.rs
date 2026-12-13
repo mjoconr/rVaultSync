@@ -10,7 +10,7 @@
 //! text `note`). It is never sent to clients and never derived from vault
 //! contents, so it doesn't weaken the zero-knowledge design.
 
-use rand::RngCore;
+use rand::{rand_core::UnwrapErr, rngs::SysRng, Rng};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -183,10 +183,10 @@ fn check_vault(vault_id: &str) -> AdminResult<()> {
 
 fn insert_token(conn: &Connection, vault_id: &str, label: &str) -> AdminResult<NewToken> {
     let mut raw = Zeroizing::new([0u8; 32]);
-    rand::rngs::OsRng.fill_bytes(raw.as_mut());
+    sys_rng().fill_bytes(raw.as_mut());
     let token = Zeroizing::new(to_hex(raw.as_ref()));
     let mut id_raw = [0u8; 8];
-    rand::rngs::OsRng.fill_bytes(&mut id_raw);
+    sys_rng().fill_bytes(&mut id_raw);
     let info = TokenInfo {
         id: to_hex(&id_raw),
         vault_id: vault_id.to_string(),
@@ -215,10 +215,15 @@ pub fn create_token(conn: &Connection, vault_id: &str, label: &str) -> AdminResu
     insert_token(conn, vault_id, label)
 }
 
+/// OS entropy source (infallible wrapper: a failing OS RNG aborts via panic).
+fn sys_rng() -> UnwrapErr<SysRng> {
+    UnwrapErr(SysRng)
+}
+
 /// A random RFC 4122 version-4 UUID from the OS CSPRNG.
 fn uuid_v4() -> String {
     let mut b = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut b);
+    sys_rng().fill_bytes(&mut b);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h = to_hex(&b);
