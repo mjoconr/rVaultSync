@@ -5,6 +5,8 @@
 [rVaultWiki](https://github.com/mjoconr/rVaultWiki) and anything else that
 speaks the same protocol.
 
+**Manual:** [mjoconr.github.io/rVaultSync](https://mjoconr.github.io/rVaultSync/) — usage and manual for installing, configuring, running and managing the server.
+
 `rvault-sync-server` is a single small binary (Axum + SQLite). Apps encrypt
 everything on the device; the server only stores and hands back opaque
 encrypted envelopes, so even a fully compromised server (or its disk) reveals

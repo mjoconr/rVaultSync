@@ -1,0 +1,13 @@
+[book]
+title = "rVaultSync Manual"
+description = "Usage and manual for rVaultSync, a tiny self-hosted zero-knowledge sync server"
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+
+[output.html]
+site-url = "/rVaultSync/"
+git-repository-url = "https://github.com/mjoconr/rVaultSync"
+edit-url-template = "https://github.com/mjoconr/rVaultSync/edit/main/docs/{path}"
