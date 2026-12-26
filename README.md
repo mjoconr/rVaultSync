@@ -56,7 +56,7 @@ interactive terminal UI.
 cargo build --release
 ./target/release/rvault-sync-server --db ./sync.sqlite --bind 127.0.0.1:8787 &
 
-# Issue a token for a vault (the Vault ID is shown in the app under Settings → Sync).
+# Issue a token for a vault (the Vault ID is shown in the app's sync settings).
 ./target/release/rvault-sync-server --db ./sync.sqlite \
     token create example-vault --app rContact --label "Laptop"
 
@@ -240,9 +240,10 @@ rvault-invite:v1:eyJ2IjoxLCJ1cmwiOiJodHRwczovL3N5bmMuZXhhbXBsZS5jb20iLC…
 ```
 
 The person joining installs the app, sets **their own master password**,
-imports their data and pastes the code (rContact: Settings → Sync → Use invite
-code). The app adopts the invite's vault id, saves the URL and token, and
-uploads their encrypted records.
+imports their data and pastes the code into the app to join the vault
+(rVaultWiki and rContact: Settings → Sync; rCamMonitor: Settings → Shared →
+Join with Invite). The app adopts the invite's vault id, saves the URL and
+token, and uploads their encrypted records.
 
 ```bash
 # URL once per server, in /etc/rvault-sync/sync.env (chmod 600):
@@ -314,7 +315,8 @@ The server is tiny, so an unprivileged LXC container is ideal.
 4. **Issue tokens:**
    `sudo -u rvault-sync rvault-sync-server token create <vault_id> --app rContact --label "Laptop"`,
    then paste the server URL `https://sync.example.com` and the token into the
-   app's Settings → Sync.
+   app's sync settings for that vault (rVaultWiki and rContact's main vault:
+   Settings → Sync; shared vaults in rContact and rCamMonitor: Settings → Shared).
 5. **Back up** `/var/lib/rvault-sync/` (encrypted data only) with your normal
    Proxmox Backup Server job or `sqlite3 sync.sqlite ".backup …"`.
 

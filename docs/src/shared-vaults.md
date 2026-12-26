@@ -27,7 +27,7 @@ sudo -u rvault-sync rvault-sync-server creator-token list
 sudo -u rvault-sync rvault-sync-server creator-token revoke <token_id>
 ```
 
-The token is printed once. `creator-token list` shows id, label, timestamps, quota and status — never the secret. Give the token only to a trusted device.
+The token is printed once. `creator-token list` shows id, label, timestamps, quota and status — never the secret. Give the token only to a trusted device. Use it to create a shared vault in the app (rContact and rCamMonitor: **Settings → Shared → Create Shared Vault**).
 
 ## Create a vault from the app
 
@@ -70,7 +70,7 @@ POST /v1/invites/redeem
 {"code": "rvault-join:v1:…", "label": "Bob phone"}
 ```
 
-They receive a **member** sync token for that vault only. The code works once. Existing administrator invite codes (`rvault-invite:v1:…`) are unchanged: they still carry a vault id and token and are pasted into the app; they are not redeemed through this endpoint.
+They receive a **member** sync token for that vault only. The code works once. Existing administrator invite codes (`rvault-invite:v1:…`) are unchanged: they still carry a vault id and token and are pasted into the app to join that vault; they are not redeemed through this endpoint.
 
 The owner can also mint a member token directly:
 

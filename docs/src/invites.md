@@ -6,7 +6,7 @@ Joining someone to a vault normally means sending a vault id one way and a token
 rvault-invite:v1:eyJ2IjoxLCJ1cmwiOiJodHRwczovL3N5bmMuZXhhbXBsZS5jb20iLC…
 ```
 
-The person joining installs the app, chooses **their own master password**, adds their data, and pastes the code. In rContact: **Settings → Sync → Use an Invite Code**.
+The person joining installs the app, chooses **their own master password**, adds their data, and pastes the code into the app to join the vault. In rVaultWiki and rContact that is **Settings → Sync**. In rCamMonitor shared vaults it is **Settings → Shared → Join with Invite**.
 
 ## Creating an invite
 

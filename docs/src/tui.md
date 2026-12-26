@@ -20,4 +20,4 @@ This opens an interactive screen, suitable for SSH, showing every vault with its
 | **R** | Refresh |
 | **q** | Quit |
 
-New tokens are shown once and cleared when the popup closes. Changes apply to the next request of the running server.
+New tokens are shown once and cleared when the popup closes. Enter a token or invite in the app's sync settings for that vault (see [Connecting apps](running.md#connecting-apps)). Changes apply to the next request of the running server.

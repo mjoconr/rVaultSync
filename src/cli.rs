@@ -5,7 +5,7 @@
 
 use rusqlite::Connection;
 use rvault_sync_server::invite::InvitePayload;
-use rvault_sync_server::store::{self, fmt_bytes, fmt_ts, NewToken};
+use rvault_sync_server::store::{self, fmt_bytes, fmt_ts, NewToken, TokenRole};
 
 use crate::{CreatorTokenCmd, InviteCmd, TokenCmd, VaultCmd};
 
@@ -102,9 +102,20 @@ fn print_new(new: &NewToken, what: &str) {
         new.info.id, new.info.vault_id
     );
     println!("{}", new.token.as_str());
+    let hint = match new.info.role {
+        TokenRole::Owner => {
+            "Enter it in the app's sync settings for this vault. It works immediately.\n\
+             rVaultWiki and rContact's main vault: Settings → Sync.\n\
+             Shared vaults in rContact and rCamMonitor: Settings → Shared."
+        }
+        TokenRole::Member => {
+            "Enter it in the app to sync this shared vault. It works immediately.\n\
+             rContact and rCamMonitor: Settings → Shared."
+        }
+    };
     eprintln!(
         "\nCopy it now: it is stored only as a SHA-256 hash and cannot be shown again.\n\
-         Enter it in the app (Settings → Sync) for this vault. It works immediately."
+         {hint}"
     );
 }
 
@@ -233,7 +244,8 @@ pub fn creator_token(conn: &rusqlite::Connection, cmd: CreatorTokenCmd) -> Resul
             println!("{}", new.token.as_str());
             eprintln!(
                 "\nCopy it now: it is stored only as a SHA-256 hash and cannot be shown again.\n\
-                 Give it only to a trusted device. That device can create vaults with POST /v1/vaults."
+                 Give it only to a trusted device. Use it to create a shared vault in the app.\n\
+                 rContact and rCamMonitor: Settings → Shared → Create Shared Vault."
             );
             Ok(())
         }
@@ -301,6 +313,9 @@ pub fn invite(
                     "\nThis invite contains the vault's bearer token, shown only here: send it \
                      over a private channel.\nIt never contains a password or encryption key — \
                      the person joining sets their own master password.\n\
+                     Paste the code into the app to join this vault.\n\
+                     rVaultWiki and rContact: Settings → Sync. \
+                     rCamMonitor: Settings → Shared → Join with Invite.\n\
                      Revoke it any time with: rvault-sync-server token revoke {token_id}"
                 );
             }
