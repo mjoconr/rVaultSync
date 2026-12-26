@@ -79,12 +79,12 @@ async fn db_tokens_apply_live_and_are_vault_scoped() {
 
     // Revoke: rejected on the very next request, no restart.
     store::revoke_token(&admin, &b.info.id).unwrap();
-    assert_eq!(pull_status(&url, VAULT_B, &b.token).await, 401);
+    assert_eq!(pull_status(&url, VAULT_B, &b.token).await, 403);
 
     // Rotate: old dead, new live, immediately.
     let (rotated, n) = store::rotate_token(&mut admin, VAULT_A, None).unwrap();
     assert_eq!(n, 1);
-    assert_eq!(pull_status(&url, VAULT_A, &a.token).await, 401);
+    assert_eq!(pull_status(&url, VAULT_A, &a.token).await, 403);
     assert_eq!(pull_status(&url, VAULT_A, &rotated.token).await, 200);
 
     // Deleting the vault removes its tokens too.
@@ -257,7 +257,7 @@ async fn cli_manages_tokens_for_a_running_server() {
     assert!(o.status.success(), "{}", stderr(&o));
     let rotated = stdout(&o).trim().to_string();
     assert_ne!(rotated, token);
-    assert_eq!(pull_status(&url, VAULT_A, &token).await, 401);
+    assert_eq!(pull_status(&url, VAULT_A, &token).await, 403);
     assert_eq!(pull_status(&url, VAULT_A, &rotated).await, 200);
     let o = cli(&db, &["token", "list"]);
     assert!(stdout(&o).contains("REVOKED"));
@@ -271,7 +271,7 @@ async fn cli_manages_tokens_for_a_running_server() {
         .to_string();
     let o = cli(&db, &["token", "revoke", &new_id]);
     assert!(o.status.success(), "{}", stderr(&o));
-    assert_eq!(pull_status(&url, VAULT_A, &rotated).await, 401);
+    assert_eq!(pull_status(&url, VAULT_A, &rotated).await, 403);
     assert!(!cli(&db, &["token", "revoke", &new_id]).status.success());
     assert!(!cli(&db, &["token", "revoke", "doesnotexist"])
         .status

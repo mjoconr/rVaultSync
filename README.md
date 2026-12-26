@@ -81,6 +81,8 @@ that vault. Vault, record and device ids are 1–128 chars of `A-Z a-z 0-9 - _`.
 | `GET /v1/vaults/{vault_id}/pull?since={seq}[&limit={n}]` | `PullResponse {envelopes:[{seq, record_id, device_id, updated_at, deleted, ciphertext}], latest_seq, has_more}` — `limit` is optional, clamped to `1..=500`, default `500` |
 | `POST /v1/vaults/{vault_id}/push` | `PushRequest {base_seq, envelopes:[{record_id, device_id, updated_at, deleted, ciphertext}]}` → `PushResponse {accepted, latest_seq}` |
 | `GET /v1/vaults/{vault_id}/events` | Server-Sent Events stream of live-update wake-ups (see [Live updates](#live-updates-sse)) |
+| `GET /v1/vaults/{vault_id}/status` | Check-in: `{"vault_id","status":"active","role":"owner"\|"member","token_id"}` |
+| `DELETE /v1/vaults/{vault_id}` | Owner token: wipe the vault for every client; **200** `{"vault_id","status":"wiped","wiped_at"}` |
 | `POST /v1/vaults` | Creator token: provision a vault; **201** with `vault_id` and an owner token |
 | `POST /v1/vaults/{vault_id}/invites` | Owner token: mint a one-time member invite |
 | `POST /v1/invites/redeem` | Redeem a member invite for a member sync token |
@@ -96,6 +98,9 @@ that vault. Vault, record and device ids are 1–128 chars of `A-Z a-z 0-9 - _`.
   otherwise).
 - **Compaction:** only the newest version of each record is kept.
 - Limits: over-size records, too many records, or an over-size body → **413**.
+- A revoked vault token → **403** `{"error":"token_revoked","latest_seq":null,"message":"this vault sync token has been revoked"}`.
+- A wiped vault, presented with a token that belonged to it → **410** `{"error":"vault_wiped","latest_seq":null,"vault_id":"…","wiped_at":…}`.
+- Unknown tokens stay **401** `unauthorized`, including when probing another vault or a wiped vault id.
 
 ### Live updates (SSE)
 
@@ -122,6 +127,10 @@ data: {"seq":1104,"count":1}
   least one envelope: `seq` is the vault's new newest `seq`, `count` the number
   of envelopes in that push. A listener that falls too far behind gets a single
   catch-up `update` with the latest `seq` and `count` `0`.
+- `token_revoked` (`data: {"vault_id":"…","reason":"token_revoked"}`) is sent
+  only to the live stream that used the revoked token; that stream then closes.
+- `vault_wiped` (`data: {"vault_id":"…","reason":"vault_wiped"}`) is sent to
+  every live stream on that vault; those streams then close.
 - Events are **zero-knowledge**: only `seq` and `count`, never ciphertext,
   record ids or device ids. Treat them as a wake-up, then `pull?since=…`.
 - A `: keepalive` comment is sent every 25 seconds so proxies and NATs keep the
@@ -179,6 +188,7 @@ $S vault list                               # VAULT_ID APP ENVELOPES DEL SIZE LA
 $S vault tag <vault_id> --app rVaultWiki --note "Work wiki"   # alias: vault set-meta
 $S vault tag <vault_id> --note ""           # "" clears a field
 $S vault delete <vault_id> --yes            # records + tokens + tag/note
+$S vault wipe <vault_id>                   # purge envelopes, revoke tokens, tombstone for clients
 
 $S token create <vault_id> --label "Laptop" [--app rContact] [--note "Family"] [--role owner|member]
 $S token list [--vault <vault_id>]          # never shows token values
@@ -435,6 +445,21 @@ from step 2. Keep the old database until you have confirmed every device syncs.
 An `rvaultwiki-sync-server` database (default port `8788`) upgrades the same
 way (its env file is `/etc/rvaultwiki/sync.env`). You can keep wiki vaults on
 their own instance, or serve both apps from one rVaultSync instance.
+
+## Client security requirements for shared vaults
+
+Every client app (`rContact`, `rVaultWiki`, `rCamMonitor`, and others) must:
+
+- On `token_revoked` or `vault_wiped` (HTTP or SSE): immediately lock, unlink,
+  remove stored Keychain/biometric keys, and delete the local shared vault file.
+- For **member** role vaults: disable bulk export (vCard/CSV/JSON/etc.), disable
+  backup/save-copy, disable moving records out to another vault, and store the
+  file in private app storage without exposing file paths.
+- Optional offline check-in lease: if `GET /status` cannot be reached for a
+  bounded period, lock the member vault until the next successful check-in.
+
+See the [manual](https://mjoconr.github.io/rVaultSync/shared-vaults.html) for
+the full shared-vault protocol.
 
 ## Security notes
 

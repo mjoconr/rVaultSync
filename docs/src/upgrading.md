@@ -1,6 +1,6 @@
 # Upgrading from rcontact-sync-server
 
-rVaultSync reads an `rcontact-sync-server` v0.3.x (or `rvaultwiki-sync-server`) database as it is: same tables, same tokens and same sequence numbers. Apps need no changes and keep their tokens. On first open it adds a `role` column (existing tokens become **owner**), plus tables for creator tokens and member invites. Sync endpoints behave as before.
+rVaultSync reads an `rcontact-sync-server` v0.3.x (or `rvaultwiki-sync-server`) database as it is: same tables, same tokens and same sequence numbers. Apps need no changes and keep their tokens. On first open it adds a `role` column (existing tokens become **owner**), plus tables for creator tokens, member invites and wipe tombstones (`wiped_vaults`). Sync endpoints behave as before. Existing clients keep working; newer clients can use `GET /status`, `token_revoked` and `vault_wiped`.
 
 ## Option A: swap the program, keep everything else
 

@@ -59,6 +59,34 @@ pub struct ErrorResponse {
     pub error: String,
     #[serde(default)]
     pub latest_seq: Option<i64>,
+    /// Human-readable detail for machine-readable errors such as `token_revoked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Present on `vault_wiped` so a client can confirm which vault to delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_id: Option<String>,
+    /// Millisecond Unix timestamp of a vault wipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiped_at: Option<i64>,
+}
+
+/// `GET /v1/vaults/{vault_id}/status` — cheap check-in for role and wipe state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultStatusResponse {
+    pub vault_id: String,
+    pub status: String,
+    pub role: String,
+    pub token_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+/// `DELETE /v1/vaults/{vault_id}` — owner wipe of a shared vault.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WipeVaultResponse {
+    pub vault_id: String,
+    pub status: String,
+    pub wiped_at: i64,
 }
 
 /// `POST /v1/vaults` — provision a vault with a creator token.
@@ -219,7 +247,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ErrorResponse {
                 error: "unauthorized".into(),
-                latest_seq: None
+                latest_seq: None,
+                message: None,
+                vault_id: None,
+                wiped_at: None,
             })
             .unwrap(),
             r#"{"error":"unauthorized","latest_seq":null}"#
@@ -227,10 +258,46 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ErrorResponse {
                 error: "conflict".into(),
-                latest_seq: Some(4)
+                latest_seq: Some(4),
+                message: None,
+                vault_id: None,
+                wiped_at: None,
             })
             .unwrap(),
             r#"{"error":"conflict","latest_seq":4}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorResponse {
+                error: "token_revoked".into(),
+                latest_seq: None,
+                message: Some("this vault sync token has been revoked".into()),
+                vault_id: None,
+                wiped_at: None,
+            })
+            .unwrap(),
+            r#"{"error":"token_revoked","latest_seq":null,"message":"this vault sync token has been revoked"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorResponse {
+                error: "vault_wiped".into(),
+                latest_seq: None,
+                message: None,
+                vault_id: Some("vault-a".into()),
+                wiped_at: Some(1_700_000_000_000),
+            })
+            .unwrap(),
+            r#"{"error":"vault_wiped","latest_seq":null,"vault_id":"vault-a","wiped_at":1700000000000}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&VaultStatusResponse {
+                vault_id: "vault-a".into(),
+                status: "active".into(),
+                role: "member".into(),
+                token_id: "abcd".into(),
+                label: "Phone".into(),
+            })
+            .unwrap(),
+            r#"{"vault_id":"vault-a","status":"active","role":"member","token_id":"abcd","label":"Phone"}"#
         );
     }
 

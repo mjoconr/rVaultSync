@@ -78,6 +78,7 @@ const ENV_KEYS: &[&str] = &[
         sudo -u rvault-sync rvault-sync-server token create <vault_id> --app rContact --label \"Laptop\"\n  \
         sudo -u rvault-sync rvault-sync-server token rotate <vault_id>\n  \
         sudo -u rvault-sync rvault-sync-server token revoke <token_id>\n  \
+        sudo -u rvault-sync rvault-sync-server vault wipe <vault_id>\n  \
         sudo -u rvault-sync rvault-sync-server creator-token create --label \"Alice iPhone\""
 )]
 struct Cli {
@@ -183,6 +184,9 @@ pub enum VaultCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Wipe a shared vault: purge envelopes, revoke every token and invite,
+    /// and leave a tombstone so clients delete their local copy.
+    Wipe { vault_id: String },
 }
 
 #[derive(Subcommand, Debug)]

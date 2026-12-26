@@ -49,6 +49,7 @@ pub enum AdminError {
     QuotaExceeded(String),
     LimitReached(String),
     Forbidden(String),
+    VaultWiped(String),
     Db(rusqlite::Error),
 }
 
@@ -73,6 +74,7 @@ impl std::fmt::Display for AdminError {
             }
             Self::VaultExists(v) => write!(f, "vault {v:?} already exists"),
             Self::QuotaExceeded(m) | Self::LimitReached(m) | Self::Forbidden(m) => write!(f, "{m}"),
+            Self::VaultWiped(v) => write!(f, "vault {v:?} has been wiped"),
             Self::Db(e) => write!(f, "database error: {e}"),
         }
     }
@@ -231,7 +233,11 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              created_by TEXT NOT NULL DEFAULT ''
          );
          CREATE INDEX IF NOT EXISTS idx_member_invites_vault
-             ON member_invites(vault_id, redeemed_at, revoked_at);",
+             ON member_invites(vault_id, redeemed_at, revoked_at);
+         CREATE TABLE IF NOT EXISTS wiped_vaults (
+             vault_id TEXT PRIMARY KEY,
+             wiped_at INTEGER NOT NULL
+         );",
     )?;
     if !table_has_column(conn, "vault_tokens", "role")? {
         conn.execute(
@@ -326,6 +332,25 @@ impl std::fmt::Debug for NewMemberInvite {
 pub(crate) struct DbTokenAuth {
     pub id: String,
     pub role: TokenRole,
+    pub label: String,
+}
+
+/// Outcome of looking up a presented vault token, including revoked and wiped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VaultAccess {
+    Active(DbTokenAuth),
+    TokenRevoked,
+    VaultWiped { wiped_at: i64 },
+    Unknown,
+}
+
+/// Persistent tombstone written when a vault is wiped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WipeInfo {
+    pub vault_id: String,
+    pub wiped_at: i64,
+    pub envelopes: usize,
+    pub tokens: usize,
 }
 
 impl TokenInfo {
@@ -442,6 +467,7 @@ pub fn create_token_with_role(
     role: TokenRole,
 ) -> AdminResult<NewToken> {
     check_vault(vault_id)?;
+    refuse_if_wiped(conn, vault_id)?;
     insert_token(conn, vault_id, label, role)
 }
 
@@ -503,6 +529,7 @@ pub fn rotate_token(
     label: Option<&str>,
 ) -> AdminResult<(NewToken, usize)> {
     check_vault(vault_id)?;
+    refuse_if_wiped(conn, vault_id)?;
     let tx = conn.transaction()?;
     let label = match label {
         Some(l) => l.to_string(),
@@ -756,10 +783,34 @@ pub(crate) fn db_token_auth(
     vault_id: &str,
     digest: &[u8; 32],
 ) -> rusqlite::Result<Option<DbTokenAuth>> {
+    match db_token_status(conn, vault_id, digest)? {
+        VaultAccess::Active(info) => Ok(Some(info)),
+        _ => Ok(None),
+    }
+}
+
+/// HTTP auth: does `digest` match an active DB token for `vault_id`?
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn db_token_allows(
+    conn: &Connection,
+    vault_id: &str,
+    digest: &[u8; 32],
+) -> rusqlite::Result<bool> {
+    Ok(db_token_auth(conn, vault_id, digest)?.is_some())
+}
+
+/// Look up `digest` against every token of `vault_id`, including revoked rows.
+/// A match on another vault is treated as unknown so callers cannot probe.
+pub(crate) fn db_token_status(
+    conn: &Connection,
+    vault_id: &str,
+    digest: &[u8; 32],
+) -> rusqlite::Result<VaultAccess> {
     use subtle::ConstantTimeEq;
+    let wiped_at = vault_wiped_at(conn, vault_id)?;
     let mut stmt = conn.prepare_cached(
-        "SELECT id, token_hash, last_used_at, role FROM vault_tokens
-         WHERE vault_id = ?1 AND revoked_at IS NULL",
+        "SELECT id, token_hash, last_used_at, role, label, revoked_at FROM vault_tokens
+         WHERE vault_id = ?1",
     )?;
     let rows = stmt
         .query_map(params![vault_id], |r| {
@@ -768,34 +819,130 @@ pub(crate) fn db_token_auth(
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<i64>>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<i64>>(5)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
-    let mut matched: Option<(String, Option<i64>, TokenRole)> = None;
-    for (id, hash, last, role_s) in rows {
+    struct TokenMatch {
+        id: String,
+        last_used_at: Option<i64>,
+        role: TokenRole,
+        label: String,
+        revoked_at: Option<i64>,
+    }
+    let mut matched: Option<TokenMatch> = None;
+    for (id, hash, last, role_s, label, revoked_at) in rows {
         let Some(stored) = from_hex32(&hash) else {
             continue;
         };
         if bool::from(stored.ct_eq(digest)) && matched.is_none() {
             let role = TokenRole::parse(&role_s).unwrap_or(TokenRole::Member);
-            matched = Some((id, last, role));
+            matched = Some(TokenMatch {
+                id,
+                last_used_at: last,
+                role,
+                label,
+                revoked_at,
+            });
         }
     }
-    let Some((id, last, role)) = matched else {
-        return Ok(None);
+    let Some(TokenMatch {
+        id,
+        last_used_at: last,
+        role,
+        label,
+        revoked_at,
+    }) = matched
+    else {
+        return Ok(VaultAccess::Unknown);
     };
+    if let Some(wiped_at) = wiped_at {
+        return Ok(VaultAccess::VaultWiped { wiped_at });
+    }
+    if revoked_at.is_some() {
+        return Ok(VaultAccess::TokenRevoked);
+    }
     touch_last_used(conn, "vault_tokens", &id, last);
-    Ok(Some(DbTokenAuth { id, role }))
+    Ok(VaultAccess::Active(DbTokenAuth { id, role, label }))
 }
 
-/// HTTP auth: does `digest` match an active DB token for `vault_id`?
-pub(crate) fn db_token_allows(
-    conn: &Connection,
-    vault_id: &str,
-    digest: &[u8; 32],
-) -> rusqlite::Result<bool> {
-    Ok(db_token_auth(conn, vault_id, digest)?.is_some())
+/// When a vault is wiped, an env/flag token that still matches it must also
+/// see `vault_wiped` rather than succeeding or looking unknown.
+pub(crate) fn vault_wiped_at(conn: &Connection, vault_id: &str) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT wiped_at FROM wiped_vaults WHERE vault_id = ?1",
+        params![vault_id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+fn vault_is_wiped(conn: &Connection, vault_id: &str) -> AdminResult<bool> {
+    Ok(vault_wiped_at(conn, vault_id)?.is_some())
+}
+
+fn refuse_if_wiped(conn: &Connection, vault_id: &str) -> AdminResult<()> {
+    if vault_is_wiped(conn, vault_id)? {
+        Err(AdminError::VaultWiped(vault_id.to_string()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Owner/admin wipe: delete envelopes, revoke every token and unredeemed
+/// invite, drop metadata, and record a persistent tombstone. Tokens stay as
+/// revoked rows so a later request with a previously valid token can be told
+/// `vault_wiped` instead of looking like an unknown credential.
+pub fn wipe_vault(conn: &mut Connection, vault_id: &str) -> AdminResult<WipeInfo> {
+    check_vault(vault_id)?;
+    if let Some(wiped_at) = vault_wiped_at(conn, vault_id)? {
+        return Ok(WipeInfo {
+            vault_id: vault_id.to_string(),
+            wiped_at,
+            envelopes: 0,
+            tokens: 0,
+        });
+    }
+    let tx = conn.transaction()?;
+    let envelopes = tx.execute(
+        "DELETE FROM envelopes WHERE vault_id = ?1",
+        params![vault_id],
+    )?;
+    let now = now_ms();
+    let tokens = tx.execute(
+        "UPDATE vault_tokens SET revoked_at = ?2 WHERE vault_id = ?1 AND revoked_at IS NULL",
+        params![vault_id, now],
+    )?;
+    let invites = tx.execute(
+        "UPDATE member_invites SET revoked_at = ?2
+         WHERE vault_id = ?1 AND revoked_at IS NULL AND redeemed_at IS NULL",
+        params![vault_id, now],
+    )?;
+    let meta = tx.execute(
+        "DELETE FROM vault_meta WHERE vault_id = ?1",
+        params![vault_id],
+    )?;
+    let remaining_tokens: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM vault_tokens WHERE vault_id = ?1",
+        params![vault_id],
+        |r| r.get(0),
+    )?;
+    if envelopes == 0 && tokens == 0 && invites == 0 && meta == 0 && remaining_tokens == 0 {
+        return Err(AdminError::VaultNotFound(vault_id.to_string()));
+    }
+    tx.execute(
+        "INSERT INTO wiped_vaults (vault_id, wiped_at) VALUES (?1, ?2)",
+        params![vault_id, now],
+    )?;
+    tx.commit()?;
+    Ok(WipeInfo {
+        vault_id: vault_id.to_string(),
+        wiped_at: now,
+        envelopes,
+        tokens,
+    })
 }
 
 /// True if `digest` matches any active vault sync token (any vault). Used so
@@ -1012,7 +1159,7 @@ pub fn provision_vault(
         }
         None => uuid_v4(),
     };
-    if vault_occupied(conn, &vault_id)? {
+    if vault_is_wiped(conn, &vault_id)? || vault_occupied(conn, &vault_id)? {
         return Err(AdminError::VaultExists(vault_id));
     }
     if let Some(max) = creator.max_vaults {
@@ -1058,6 +1205,7 @@ pub fn create_member_invite(
     created_by: &str,
 ) -> AdminResult<NewMemberInvite> {
     check_vault(vault_id)?;
+    refuse_if_wiped(conn, vault_id)?;
     let ttl = ttl_ms.unwrap_or(DEFAULT_INVITE_TTL_MS);
     if !(MIN_INVITE_TTL_MS..=MAX_INVITE_TTL_MS).contains(&ttl) {
         return Err(AdminError::InvalidMeta(format!(
@@ -1229,6 +1377,7 @@ pub fn revoke_member_invite(
 /// Mint a member token for `vault_id` (owner HTTP path).
 pub fn mint_member_token(conn: &Connection, vault_id: &str, label: &str) -> AdminResult<NewToken> {
     check_vault(vault_id)?;
+    refuse_if_wiped(conn, vault_id)?;
     if count_active_members(conn, vault_id)? >= MAX_MEMBER_TOKENS_PER_VAULT {
         return Err(AdminError::LimitReached(
             "too many member tokens for this vault".into(),
@@ -1392,6 +1541,14 @@ mod tests {
 
         revoke_token(&conn, &new.info.id).unwrap();
         assert!(!db_token_allows(&conn, "vault-a", &token_digest(&new.token)).unwrap());
+        assert_eq!(
+            db_token_status(&conn, "vault-a", &token_digest(&new.token)).unwrap(),
+            VaultAccess::TokenRevoked
+        );
+        assert_eq!(
+            db_token_status(&conn, "vault-b", &token_digest(&new.token)).unwrap(),
+            VaultAccess::Unknown
+        );
         assert!(matches!(
             revoke_token(&conn, &new.info.id),
             Err(AdminError::TokenAlreadyRevoked(_))
@@ -1640,5 +1797,45 @@ mod tests {
             revoke_member_token(&conn, "vault-b", &member.info.id),
             Err(AdminError::TokenNotFound(_))
         ));
+    }
+
+    #[test]
+    fn wipe_vault_tombstones_and_revoked_tokens_report_wiped() {
+        let mut conn = open_memory_db().unwrap();
+        let owner = create_token(&conn, "vault-a", "Owner").unwrap();
+        let member = mint_member_token(&conn, "vault-a", "Bob").unwrap();
+        conn.execute(
+            "INSERT INTO envelopes (vault_id, record_id, device_id, updated_at, deleted, ciphertext, received_at)
+             VALUES ('vault-a','r1','d',1,0,x'0102',1000)",
+            [],
+        )
+        .unwrap();
+        let wiped = wipe_vault(&mut conn, "vault-a").unwrap();
+        assert_eq!(wiped.vault_id, "vault-a");
+        assert!(wiped.wiped_at > 0);
+        assert_eq!(wiped.envelopes, 1);
+        assert_eq!(wiped.tokens, 2);
+        assert_eq!(
+            db_token_status(&conn, "vault-a", &token_digest(&owner.token)).unwrap(),
+            VaultAccess::VaultWiped {
+                wiped_at: wiped.wiped_at
+            }
+        );
+        assert_eq!(
+            db_token_status(&conn, "vault-a", &token_digest(&member.token)).unwrap(),
+            VaultAccess::VaultWiped {
+                wiped_at: wiped.wiped_at
+            }
+        );
+        assert_eq!(
+            db_token_status(&conn, "vault-b", &token_digest(&owner.token)).unwrap(),
+            VaultAccess::Unknown
+        );
+        assert!(matches!(
+            create_token(&conn, "vault-a", "again"),
+            Err(AdminError::VaultWiped(_))
+        ));
+        let again = wipe_vault(&mut conn, "vault-a").unwrap();
+        assert_eq!(again.wiped_at, wiped.wiped_at);
     }
 }

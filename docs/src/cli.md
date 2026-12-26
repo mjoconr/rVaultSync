@@ -17,7 +17,10 @@ $S vault list                               # id, app, records, size, last updat
 $S vault tag <vault_id> --app rContact --note "Family"   # alias: vault set-meta
 $S vault tag <vault_id> --note ""           # "" clears a field
 $S vault delete <vault_id> --yes            # deletes the vault's records, tokens and tag/note
+$S vault wipe <vault_id>                   # purge envelopes, revoke tokens, leave a wipe tombstone
 ```
+
+`vault wipe` is the administrator equivalent of the owner's `DELETE /v1/vaults/{vault_id}`. Clients that still hold a token for that vault then receive **410** `vault_wiped` and must delete their local copy. `vault delete` removes the vault without that tombstone.
 
 The app tag and note are labels for you only. They are never sent to the apps.
 
@@ -32,6 +35,8 @@ $S token list [--vault <vault_id>]          # never shows token values
 $S token rotate <vault_id> [--label …]      # revokes all active tokens and issues one new one
 $S token revoke <token_id>
 ```
+
+After `token revoke`, the next request with that token returns **403** `token_revoked`. A live `/events` stream using that token receives `event: token_revoked` and closes. Other tokens on the same vault keep working.
 
 - `token create` and `token rotate` print the new token **once**. Copy it then; it can't be shown again. Add `2>/dev/null` to get only the token.
 - New tokens are **owner** tokens unless you pass `--role member`. Owner tokens can invite members from the app; member tokens can only sync. See [Shared vaults](shared-vaults.md).

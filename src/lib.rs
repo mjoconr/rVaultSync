@@ -18,7 +18,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use base64::Engine;
@@ -31,14 +31,20 @@ pub mod events;
 pub mod invite;
 pub mod protocol;
 pub mod store;
-use events::{EventHub, Subscription, VaultEvent};
+use events::{EventHub, LiveEvent, Subscription, VaultEvent};
 use protocol::{
     CreateInviteRequest, CreateInviteResponse, CreateVaultRequest, CreateVaultResponse, Envelope,
     ErrorResponse, InviteMeta, ListInvitesResponse, ListTokensResponse, MintMemberRequest,
     MintMemberResponse, PullResponse, PushRequest, PushResponse, RedeemInviteRequest,
-    RedeemInviteResponse, StoredEnvelope, TokenMeta,
+    RedeemInviteResponse, StoredEnvelope, TokenMeta, VaultStatusResponse, WipeVaultResponse,
 };
+use store::VaultAccess;
 pub use store::{valid_id, TokenRole};
+
+/// How often a live SSE stream re-reads the database so a CLI `token revoke`
+/// or `vault wipe` (which cannot reach this process's event hub) still
+/// disconnects the affected client promptly.
+const SSE_AUTH_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Max JSON body for provisioning / membership endpoints (not vault push).
 const ADMIN_BODY: usize = 16 * 1024;
@@ -276,6 +282,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/v1/vaults/{vault_id}/push", post(push))
         .route("/v1/vaults/{vault_id}/pull", get(pull))
         .route("/v1/vaults/{vault_id}/events", get(events))
+        .route("/v1/vaults/{vault_id}/status", get(vault_status))
+        .route("/v1/vaults/{vault_id}", delete(wipe_vault_http))
         .route(
             "/v1/vaults",
             post(create_vault).layer(DefaultBodyLimit::max(ADMIN_BODY)),
@@ -317,15 +325,49 @@ pub async fn serve(listener: tokio::net::TcpListener, state: SharedState) -> std
     .await
 }
 
-struct ApiError(StatusCode, String, Option<i64>);
+struct ApiError {
+    status: StatusCode,
+    error: String,
+    latest_seq: Option<i64>,
+    message: Option<String>,
+    vault_id: Option<String>,
+    wiped_at: Option<i64>,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, error: impl Into<String>) -> Self {
+        Self {
+            status,
+            error: error.into(),
+            latest_seq: None,
+            message: None,
+            vault_id: None,
+            wiped_at: None,
+        }
+    }
+
+    fn conflict(latest_seq: i64) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            error: "record changed on server; pull and retry".into(),
+            latest_seq: Some(latest_seq),
+            message: None,
+            vault_id: None,
+            wiped_at: None,
+        }
+    }
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (
-            self.0,
+            self.status,
             Json(ErrorResponse {
-                error: self.1,
-                latest_seq: self.2,
+                error: self.error,
+                latest_seq: self.latest_seq,
+                message: self.message,
+                vault_id: self.vault_id,
+                wiped_at: self.wiped_at,
             }),
         )
             .into_response()
@@ -334,11 +376,7 @@ impl IntoResponse for ApiError {
 
 fn internal<E: std::fmt::Display>(e: E) -> ApiError {
     tracing::error!("internal error: {e}");
-    ApiError(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "internal error".into(),
-        None,
-    )
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
 
 fn bearer_token(headers: &HeaderMap) -> &str {
@@ -350,26 +388,51 @@ fn bearer_token(headers: &HeaderMap) -> &str {
 }
 
 fn unauthorized() -> ApiError {
-    ApiError(StatusCode::UNAUTHORIZED, "unauthorized".into(), None)
+    ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized")
 }
 
 fn forbidden() -> ApiError {
-    ApiError(StatusCode::FORBIDDEN, "forbidden".into(), None)
+    ApiError::new(StatusCode::FORBIDDEN, "forbidden")
 }
 
 fn bad_request(msg: &str) -> ApiError {
-    ApiError(StatusCode::BAD_REQUEST, msg.into(), None)
+    ApiError::new(StatusCode::BAD_REQUEST, msg)
+}
+
+fn token_revoked() -> ApiError {
+    let mut err = ApiError::new(StatusCode::FORBIDDEN, "token_revoked");
+    err.message = Some("this vault sync token has been revoked".into());
+    err
+}
+
+fn vault_wiped(vault_id: &str, wiped_at: i64) -> ApiError {
+    let mut err = ApiError::new(StatusCode::GONE, "vault_wiped");
+    err.vault_id = Some(vault_id.to_string());
+    err.wiped_at = Some(wiped_at);
+    err
+}
+
+/// Authenticated vault session after a successful token check.
+#[derive(Clone)]
+struct AuthSession {
+    token_id: String,
+    role: TokenRole,
+    label: String,
 }
 
 /// Accept the request if the Bearer token is (a) an active SQLite-backed token
 /// issued for this exact vault, or (b) an env-configured
 /// `RVAULT_SYNC_TOKENS` / `RVAULT_SYNC_TOKEN` token. DB tokens are read
 /// live, so admin changes apply to the very next request.
+///
+/// A revoked token for **this** vault returns **403** `token_revoked`. A
+/// previously valid token for a wiped vault returns **410** `vault_wiped`.
+/// Unknown tokens, and tokens that belong to a different vault, stay **401**.
 async fn authorize(
     state: &SharedState,
     headers: &HeaderMap,
     vault_id: &str,
-) -> Result<(), ApiError> {
+) -> Result<AuthSession, ApiError> {
     if !valid_id(vault_id) {
         return Err(bad_request("invalid vault id"));
     }
@@ -377,21 +440,34 @@ async fn authorize(
     if token.is_empty() {
         return Err(unauthorized());
     }
-    if state.auth.allows(vault_id, token) {
-        return Ok(());
-    }
     let d = digest(token);
+    let env_ok = state.auth.allows(vault_id, token);
     let st = Arc::clone(state);
     let vault = vault_id.to_string();
-    let ok = run_blocking(move || {
+    let access = run_blocking(move || {
         let conn = st.db.lock().map_err(internal)?;
-        store::db_token_allows(&conn, &vault, &d).map_err(internal)
+        if env_ok {
+            if let Some(wiped_at) = store::vault_wiped_at(&conn, &vault).map_err(internal)? {
+                return Ok(VaultAccess::VaultWiped { wiped_at });
+            }
+            return Ok(VaultAccess::Active(store::DbTokenAuth {
+                id: String::new(),
+                role: TokenRole::Owner,
+                label: String::new(),
+            }));
+        }
+        store::db_token_status(&conn, &vault, &d).map_err(internal)
     })
     .await?;
-    if ok {
-        Ok(())
-    } else {
-        Err(unauthorized())
+    match access {
+        VaultAccess::Active(info) => Ok(AuthSession {
+            token_id: info.id,
+            role: info.role,
+            label: info.label,
+        }),
+        VaultAccess::TokenRevoked => Err(token_revoked()),
+        VaultAccess::VaultWiped { wiped_at } => Err(vault_wiped(vault_id, wiped_at)),
+        VaultAccess::Unknown => Err(unauthorized()),
     }
 }
 
@@ -425,7 +501,36 @@ async fn authorize_owner(
             Err(forbidden())
         };
     }
+    let wiped = {
+        let st = Arc::clone(state);
+        let vault = vault_id.to_string();
+        let digest = d;
+        run_blocking(move || {
+            let conn = st.db.lock().map_err(internal)?;
+            match store::db_token_status(&conn, &vault, &digest).map_err(internal)? {
+                VaultAccess::VaultWiped { wiped_at } => Ok(Some(wiped_at)),
+                VaultAccess::TokenRevoked => Err(token_revoked()),
+                _ => Ok(None),
+            }
+        })
+        .await?
+    };
+    if let Some(wiped_at) = wiped {
+        return Err(vault_wiped(vault_id, wiped_at));
+    }
     if state.auth.allows(vault_id, token) {
+        let wiped_at = {
+            let st = Arc::clone(state);
+            let vault = vault_id.to_string();
+            run_blocking(move || {
+                let conn = st.db.lock().map_err(internal)?;
+                store::vault_wiped_at(&conn, &vault).map_err(internal)
+            })
+            .await?
+        };
+        if let Some(wiped_at) = wiped_at {
+            return Err(vault_wiped(vault_id, wiped_at));
+        }
         // Env/flag tokens can sync but cannot administer membership over HTTP.
         return Err(forbidden());
     }
@@ -439,22 +544,27 @@ fn admin_error(e: store::AdminError) -> ApiError {
             bad_request("invalid request")
         }
         store::AdminError::VaultExists(_) => {
-            ApiError(StatusCode::CONFLICT, "vault already exists".into(), None)
+            ApiError::new(StatusCode::CONFLICT, "vault already exists")
         }
         store::AdminError::QuotaExceeded(_) | store::AdminError::LimitReached(_) => {
-            ApiError(StatusCode::FORBIDDEN, "forbidden".into(), None)
+            ApiError::new(StatusCode::FORBIDDEN, "forbidden")
         }
         store::AdminError::Forbidden(_) => unauthorized(),
         store::AdminError::TokenNotFound(_)
         | store::AdminError::InviteNotFound(_)
         | store::AdminError::VaultNotFound(_)
         | store::AdminError::CreatorTokenNotFound(_) => {
-            ApiError(StatusCode::NOT_FOUND, "not found".into(), None)
+            ApiError::new(StatusCode::NOT_FOUND, "not found")
         }
         store::AdminError::TokenAlreadyRevoked(_)
         | store::AdminError::InviteAlreadyClosed(_)
         | store::AdminError::CreatorTokenAlreadyRevoked(_) => {
-            ApiError(StatusCode::CONFLICT, "already closed".into(), None)
+            ApiError::new(StatusCode::CONFLICT, "already closed")
+        }
+        store::AdminError::VaultWiped(v) => {
+            // Looked up by the caller when a timestamp is required; this path
+            // is for admin operations on a vault that can no longer change.
+            vault_wiped(&v, 0)
         }
         store::AdminError::Db(e) => internal(e),
     }
@@ -566,7 +676,10 @@ async fn events(
     UrlPath(vault_id): UrlPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    authorize(&state, &headers, &vault_id).await?;
+    let session = authorize(&state, &headers, &vault_id).await?;
+    let token = bearer_token(&headers).to_string();
+    let digest = digest(&token);
+    let env_ok = state.auth.allows(&vault_id, &token);
     // Subscribe before reading `seq` so no push can slip between the two.
     let sub = state.events.subscribe(&vault_id);
     let seq = {
@@ -578,13 +691,21 @@ async fn events(
         })
         .await?
     };
-    let mut resp = Sse::new(event_stream(state, vault_id, sub, seq))
-        .keep_alive(
-            KeepAlive::new()
-                .interval(std::time::Duration::from_secs(25))
-                .text("keepalive"),
-        )
-        .into_response();
+    let mut resp = Sse::new(event_stream(
+        state,
+        vault_id,
+        sub,
+        seq,
+        session.token_id,
+        digest,
+        env_ok,
+    ))
+    .keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(25))
+            .text("keepalive"),
+    )
+    .into_response();
     // Tell Caddy / nginx to flush every event instead of buffering.
     resp.headers_mut().insert(
         HeaderName::from_static("x-accel-buffering"),
@@ -596,6 +717,7 @@ async fn events(
 enum Phase {
     Ready(i64),
     Live,
+    Done,
 }
 
 fn sse_event(name: &str, seq: i64, count: Option<usize>) -> Event {
@@ -606,35 +728,154 @@ fn sse_event(name: &str, seq: i64, count: Option<usize>) -> Event {
     Event::default().event(name).data(data.to_string())
 }
 
+fn sse_control(name: &str, vault_id: &str) -> Event {
+    Event::default()
+        .event(name)
+        .data(serde_json::json!({"vault_id": vault_id, "reason": name}).to_string())
+}
+
+struct SseConn {
+    phase: Phase,
+    sub: Subscription,
+    state: SharedState,
+    vault_id: String,
+    token_id: String,
+    digest: [u8; 32],
+    env_ok: bool,
+}
+
+async fn sse_access(conn: &SseConn) -> Option<VaultAccess> {
+    let st = Arc::clone(&conn.state);
+    let vault = conn.vault_id.clone();
+    let digest = conn.digest;
+    let env_ok = conn.env_ok;
+    run_blocking(move || {
+        let db = st.db.lock().map_err(internal)?;
+        if env_ok {
+            if let Some(wiped_at) = store::vault_wiped_at(&db, &vault).map_err(internal)? {
+                return Ok(VaultAccess::VaultWiped { wiped_at });
+            }
+            return Ok(VaultAccess::Active(store::DbTokenAuth {
+                id: String::new(),
+                role: TokenRole::Owner,
+                label: String::new(),
+            }));
+        }
+        store::db_token_status(&db, &vault, &digest).map_err(internal)
+    })
+    .await
+    .ok()
+}
+
 fn event_stream(
     state: SharedState,
     vault_id: String,
     sub: Subscription,
     seq: i64,
+    token_id: String,
+    digest: [u8; 32],
+    env_ok: bool,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     stream::unfold(
-        (Phase::Ready(seq), sub, state, vault_id),
-        |(phase, mut sub, state, vault_id)| async move {
-            let ev = match phase {
-                Phase::Ready(seq) => sse_event("ready", seq, None),
-                Phase::Live => match sub.recv().await {
-                    Ok(VaultEvent { seq, count }) => sse_event("update", seq, Some(count)),
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Missed some events: resync the client to the latest seq.
-                        let st = Arc::clone(&state);
-                        let vault = vault_id.clone();
-                        let seq = run_blocking(move || {
-                            let conn = st.db.lock().map_err(internal)?;
-                            latest_seq(&conn, &vault).map_err(internal)
-                        })
-                        .await
-                        .ok()?;
-                        sse_event("update", seq, Some(0))
+        SseConn {
+            phase: Phase::Ready(seq),
+            sub,
+            state,
+            vault_id,
+            token_id,
+            digest,
+            env_ok,
+        },
+        |mut conn| async move {
+            match conn.phase {
+                Phase::Done => None,
+                Phase::Ready(seq) => {
+                    conn.phase = Phase::Live;
+                    Some((Ok(sse_event("ready", seq, None)), conn))
+                }
+                Phase::Live => loop {
+                    tokio::select! {
+                        ev = conn.sub.recv() => {
+                            match ev {
+                                Ok(LiveEvent::Update(VaultEvent { seq, count })) => {
+                                    return Some((Ok(sse_event("update", seq, Some(count))), conn));
+                                }
+                                Ok(LiveEvent::TokenRevoked { token_id }) => {
+                                    if !conn.token_id.is_empty() && token_id == conn.token_id {
+                                        conn.phase = Phase::Done;
+                                        return Some((
+                                            Ok(sse_control("token_revoked", &conn.vault_id)),
+                                            conn,
+                                        ));
+                                    }
+                                }
+                                Ok(LiveEvent::VaultWiped) => {
+                                    conn.phase = Phase::Done;
+                                    return Some((
+                                        Ok(sse_control("vault_wiped", &conn.vault_id)),
+                                        conn,
+                                    ));
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    match sse_access(&conn).await {
+                                        Some(VaultAccess::TokenRevoked) => {
+                                            conn.phase = Phase::Done;
+                                            return Some((
+                                                Ok(sse_control("token_revoked", &conn.vault_id)),
+                                                conn,
+                                            ));
+                                        }
+                                        Some(VaultAccess::VaultWiped { .. }) => {
+                                            conn.phase = Phase::Done;
+                                            return Some((
+                                                Ok(sse_control("vault_wiped", &conn.vault_id)),
+                                                conn,
+                                            ));
+                                        }
+                                        _ => {
+                                            let st = Arc::clone(&conn.state);
+                                            let vault = conn.vault_id.clone();
+                                            let seq = run_blocking(move || {
+                                                let db = st.db.lock().map_err(internal)?;
+                                                latest_seq(&db, &vault).map_err(internal)
+                                            })
+                                            .await
+                                            .ok()?;
+                                            return Some((
+                                                Ok(sse_event("update", seq, Some(0))),
+                                                conn,
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    return None;
+                                }
+                            }
+                        }
+                        _ = tokio::time::sleep(SSE_AUTH_RECHECK) => {
+                            match sse_access(&conn).await {
+                                Some(VaultAccess::TokenRevoked) => {
+                                    conn.phase = Phase::Done;
+                                    return Some((
+                                        Ok(sse_control("token_revoked", &conn.vault_id)),
+                                        conn,
+                                    ));
+                                }
+                                Some(VaultAccess::VaultWiped { .. }) => {
+                                    conn.phase = Phase::Done;
+                                    return Some((
+                                        Ok(sse_control("vault_wiped", &conn.vault_id)),
+                                        conn,
+                                    ));
+                                }
+                                Some(VaultAccess::Unknown) => return None,
+                                _ => {}
+                            }
+                        }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                 },
-            };
-            Some((Ok(ev), (Phase::Live, sub, state, vault_id)))
+            }
         },
     )
 }
@@ -647,36 +888,24 @@ async fn push(
 ) -> Result<Json<PushResponse>, ApiError> {
     authorize(&state, &headers, &vault_id).await?;
     if req.envelopes.len() > state.limits.max_envelopes_per_push {
-        return Err(ApiError(
+        return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "too many records in one push".into(),
-            None,
+            "too many records in one push",
         ));
     }
     // Validate first (outside the lock).
     let mut decoded = Vec::with_capacity(req.envelopes.len());
     for e in &req.envelopes {
         if !valid_id(&e.record_id) || !valid_id(&e.device_id) {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                "invalid record or device id".into(),
-                None,
-            ));
+            return Err(bad_request("invalid record or device id"));
         }
         let ct = base64::engine::general_purpose::STANDARD
             .decode(&e.ciphertext)
-            .map_err(|_| {
-                ApiError(
-                    StatusCode::BAD_REQUEST,
-                    "ciphertext must be base64".into(),
-                    None,
-                )
-            })?;
+            .map_err(|_| bad_request("ciphertext must be base64"))?;
         if ct.len() > state.limits.max_ciphertext {
-            return Err(ApiError(
+            return Err(ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "record too large".into(),
-                None,
+                "record too large",
             ));
         }
         decoded.push(ct);
@@ -706,11 +935,7 @@ fn push_db(
             .map_err(internal)?;
         if newer.is_some() {
             let latest = latest_seq(&tx, vault_id).map_err(internal)?;
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                "record changed on server; pull and retry".into(),
-                Some(latest),
-            ));
+            return Err(ApiError::conflict(latest));
         }
     }
     let now = store::now_ms();
@@ -826,6 +1051,46 @@ async fn redeem_invite(
     .await
 }
 
+/// `GET /v1/vaults/{vault_id}/status` — role and wipe/revoke check-in.
+async fn vault_status(
+    State(state): State<SharedState>,
+    UrlPath(vault_id): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<VaultStatusResponse>, ApiError> {
+    let session = authorize(&state, &headers, &vault_id).await?;
+    Ok(Json(VaultStatusResponse {
+        vault_id,
+        status: "active".into(),
+        role: session.role.as_str().to_string(),
+        token_id: session.token_id,
+        label: session.label,
+    }))
+}
+
+/// `DELETE /v1/vaults/{vault_id}` — owner wipe: purge envelopes, revoke every
+/// token and open invite, record a tombstone, and close live SSE streams.
+async fn wipe_vault_http(
+    State(state): State<SharedState>,
+    UrlPath(vault_id): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<WipeVaultResponse>, ApiError> {
+    authorize_owner(&state, &headers, &vault_id).await?;
+    let st = Arc::clone(&state);
+    let wiped = run_blocking(move || {
+        let mut conn = st.db.lock().map_err(internal)?;
+        let info = store::wipe_vault(&mut conn, &vault_id).map_err(admin_error)?;
+        drop(conn);
+        st.events.publish_vault_wiped(&info.vault_id);
+        Ok(WipeVaultResponse {
+            vault_id: info.vault_id,
+            status: "wiped".into(),
+            wiped_at: info.wiped_at,
+        })
+    })
+    .await?;
+    Ok(Json(wiped))
+}
+
 async fn list_vault_tokens(
     State(state): State<SharedState>,
     UrlPath(vault_id): UrlPath<String>,
@@ -886,12 +1151,14 @@ async fn revoke_member_token(
 ) -> Result<Json<TokenMeta>, ApiError> {
     authorize_owner(&state, &headers, &vault_id).await?;
     if !valid_id(&token_id) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not found".into(), None));
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "not found"));
     }
     let st = Arc::clone(&state);
     run_blocking(move || {
         let conn = st.db.lock().map_err(internal)?;
         let t = store::revoke_member_token(&conn, &vault_id, &token_id).map_err(admin_error)?;
+        drop(conn);
+        st.events.publish_token_revoked(&vault_id, &t.id);
         Ok(Json(TokenMeta {
             id: t.id,
             label: t.label,
@@ -975,7 +1242,7 @@ async fn revoke_member_invite(
 ) -> Result<Json<InviteMeta>, ApiError> {
     authorize_owner(&state, &headers, &vault_id).await?;
     if !valid_id(&invite_id) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "not found".into(), None));
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "not found"));
     }
     let st = Arc::clone(&state);
     run_blocking(move || {

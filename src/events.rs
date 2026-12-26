@@ -1,8 +1,8 @@
 //! Zero-knowledge live-update hub behind `GET /v1/vaults/{vault_id}/events`.
 //!
-//! The hub only ever carries a vault's newest `seq` and how many envelopes a
-//! push committed: never ciphertext, record ids or device ids. Clients treat
-//! an event as a wake-up and then `pull` as usual.
+//! Push wake-ups carry only a vault's newest `seq` and how many envelopes a
+//! push committed: never ciphertext, record ids or device ids. Control events
+//! (`token_revoked`, `vault_wiped`) tell a listener to drop the local vault.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -22,9 +22,20 @@ pub struct VaultEvent {
     pub count: usize,
 }
 
-type Channels = HashMap<String, broadcast::Sender<VaultEvent>>;
+/// Events delivered on a vault's live-update channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveEvent {
+    /// A push committed; clients should pull.
+    Update(VaultEvent),
+    /// One member token was revoked. Listeners filter on `token_id`.
+    TokenRevoked { token_id: String },
+    /// The owner (or an administrator) wiped the vault for every client.
+    VaultWiped,
+}
 
-/// In-memory fan-out of [`VaultEvent`]s, one lazily-created channel per vault.
+type Channels = HashMap<String, broadcast::Sender<LiveEvent>>;
+
+/// In-memory fan-out of [`LiveEvent`]s, one lazily-created channel per vault.
 /// A channel disappears as soon as its last subscriber goes away, so idle
 /// vaults never leak memory.
 #[derive(Default)]
@@ -56,6 +67,26 @@ impl EventHub {
     /// Tell every active listener of `vault_id`. Does nothing (and allocates
     /// nothing) when nobody listens.
     pub fn publish(&self, vault_id: &str, event: VaultEvent) {
+        self.publish_live(vault_id, LiveEvent::Update(event));
+    }
+
+    /// Notify listeners that `token_id` was revoked. Each SSE connection
+    /// ignores the event unless it authenticated with that token.
+    pub fn publish_token_revoked(&self, vault_id: &str, token_id: &str) {
+        self.publish_live(
+            vault_id,
+            LiveEvent::TokenRevoked {
+                token_id: token_id.to_string(),
+            },
+        );
+    }
+
+    /// Notify every listener of `vault_id` that the vault was wiped.
+    pub fn publish_vault_wiped(&self, vault_id: &str) {
+        self.publish_live(vault_id, LiveEvent::VaultWiped);
+    }
+
+    fn publish_live(&self, vault_id: &str, event: LiveEvent) {
         let mut channels = self.lock();
         let Some(tx) = channels.get(vault_id) else {
             return;
@@ -83,14 +114,14 @@ impl EventHub {
 
 /// A live listener on one vault.
 pub struct Subscription {
-    rx: Option<broadcast::Receiver<VaultEvent>>,
+    rx: Option<broadcast::Receiver<LiveEvent>>,
     hub: Arc<EventHub>,
     vault_id: String,
 }
 
 impl Subscription {
     /// Next event, or `Err(Lagged)` if this listener missed some.
-    pub async fn recv(&mut self) -> Result<VaultEvent, broadcast::error::RecvError> {
+    pub async fn recv(&mut self) -> Result<LiveEvent, broadcast::error::RecvError> {
         match self.rx.as_mut() {
             Some(rx) => rx.recv().await,
             None => Err(broadcast::error::RecvError::Closed),
@@ -116,9 +147,30 @@ mod tests {
         let mut a = hub.subscribe("a");
         let mut b = hub.subscribe("b");
         hub.publish("a", VaultEvent { seq: 5, count: 2 });
-        assert_eq!(a.recv().await.unwrap(), VaultEvent { seq: 5, count: 2 });
+        assert_eq!(
+            a.recv().await.unwrap(),
+            LiveEvent::Update(VaultEvent { seq: 5, count: 2 })
+        );
         hub.publish("b", VaultEvent { seq: 9, count: 1 });
-        assert_eq!(b.recv().await.unwrap(), VaultEvent { seq: 9, count: 1 });
+        assert_eq!(
+            b.recv().await.unwrap(),
+            LiveEvent::Update(VaultEvent { seq: 9, count: 1 })
+        );
+    }
+
+    #[tokio::test]
+    async fn token_revoked_and_vault_wiped_reach_listeners() {
+        let hub = Arc::new(EventHub::default());
+        let mut a = hub.subscribe("a");
+        hub.publish_token_revoked("a", "tok-1");
+        assert_eq!(
+            a.recv().await.unwrap(),
+            LiveEvent::TokenRevoked {
+                token_id: "tok-1".into()
+            }
+        );
+        hub.publish_vault_wiped("a");
+        assert_eq!(a.recv().await.unwrap(), LiveEvent::VaultWiped);
     }
 
     #[test]

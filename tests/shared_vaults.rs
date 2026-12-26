@@ -377,7 +377,7 @@ async fn owner_revoke_cuts_member_sync_immediately() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
-    assert_eq!(pull_status(&url, VAULT_A, &member.token).await, 401);
+    assert_eq!(pull_status(&url, VAULT_A, &member.token).await, 403);
     assert_eq!(pull_status(&url, VAULT_A, &owner.token).await, 200);
 
     // Owner cannot revoke their own owner token through the member path.
