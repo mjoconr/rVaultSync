@@ -763,7 +763,7 @@ impl App {
         .highlight_symbol("▶ ");
         if self.vaults.is_empty() {
             f.render_widget(
-                Paragraph::new("No vaults yet. Press `a` to issue a token for a vault ID (shown in the app under Settings → Sync).")
+                Paragraph::new("No vaults yet. Press `a` to issue a token for a vault ID (shown in the app's sync settings).")
                     .wrap(Wrap { trim: true })
                     .block(self.pane_block(" Vaults (0) ".into(), Pane::Vaults)),
                 area,
@@ -908,7 +908,7 @@ fn popup(f: &mut Frame<'_>, width: u16, height: u16, title: &str, color: Color) 
 }
 
 fn draw_form(f: &mut Frame<'_>, form: &Form) {
-    let inner = popup(f, 80, 10, "New token", Color::Cyan);
+    let inner = popup(f, 80, 11, "New token", Color::Cyan);
     let field = |name: &str, val: &str, active: bool, ok: bool| {
         let style = match (active, ok) {
             (_, false) => Style::new().fg(Color::Red),
@@ -931,8 +931,7 @@ fn draw_form(f: &mut Frame<'_>, form: &Form) {
         field("Label", &form.label, form.field == Field::Label, true),
         Line::raw(""),
         Line::from(
-            "Vault ID: from the app (Settings → Sync). Label: optional, e.g. \"Laptop\"."
-                .dark_gray(),
+            "Vault ID: from the app's sync settings. Label: optional, e.g. \"Laptop\".".dark_gray(),
         ),
         Line::from(
             "Enter next/create  ·  Tab switch field  ·  Ctrl-U clear  ·  Esc cancel".dark_gray(),
@@ -1053,7 +1052,7 @@ fn draw_shown(f: &mut Frame<'_>, s: &Shown) {
     let inner = if invite {
         popup(f, 100, 20, "New invite code — shown ONCE", Color::Green)
     } else {
-        popup(f, 84, 14, "New token — shown ONCE", Color::Green)
+        popup(f, 84, 16, "New token — shown ONCE", Color::Green)
     };
     let mut lines = Vec::new();
     if let Some(n) = s.revoked {
@@ -1084,7 +1083,10 @@ fn draw_shown(f: &mut Frame<'_>, s: &Shown) {
             "vault's bearer token. It holds no password or encryption key — they set their",
         ));
         lines.push(Line::raw(
-            "own master password. Paste it into the app (Settings → Sync → Use invite code).",
+            "own master password. Paste the code into the app to join this vault.",
+        ));
+        lines.push(Line::raw(
+            "rVaultWiki / rContact: Settings → Sync. rCamMonitor: Settings → Shared.",
         ));
         lines.push(Line::raw(
             "Only the token's SHA-256 hash is stored: it can never be shown again.",
@@ -1093,8 +1095,12 @@ fn draw_shown(f: &mut Frame<'_>, s: &Shown) {
         lines.push(Line::raw(
             "Select and copy it now. Only its SHA-256 hash is stored —",
         ));
+        lines.push(Line::raw("it can never be shown again."));
         lines.push(Line::raw(
-            "it can never be shown again. Enter it in the app → Settings → Sync.",
+            "Enter it in the app's sync settings for this vault.",
+        ));
+        lines.push(Line::raw(
+            "rVaultWiki / rContact main: Settings → Sync. Shared: Settings → Shared.",
         ));
     }
     lines.push(Line::raw("It is already active on the running server."));

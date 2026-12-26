@@ -28,7 +28,15 @@ curl -s http://127.0.0.1:8787/health
 
 In production the server should be reached over **HTTPS**. Apps refuse plain `http://` except for localhost, local network addresses and Tailscale addresses.
 
-In the app, enter the server address (for example `https://sync.example.com`) and the vault's token. In rContact this is **Settings → Sync**. The **Vault ID** shown there is the id the server uses for that vault.
+In the app, enter the server address (for example `https://sync.example.com`) and the vault's token in that app's sync settings. The **Vault ID** shown there is the id the server uses for that vault.
+
+Where those settings live depends on the app:
+
+- **rVaultWiki:** **Settings → Sync** (one vault).
+- **rContact:** the main vault is **Settings → Sync**. Shared vaults are moving to **Settings → Shared**.
+- **rCamMonitor:** shared vaults are **Settings → Shared** (Create Shared Vault, Join with Invite, Members, Invite).
+
+A **creator token** is used to create a shared vault in the app. An **invite code** is pasted in the same place that app uses to join a vault.
 
 ## Live updates
 
