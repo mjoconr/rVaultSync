@@ -36,7 +36,34 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  # Refuse to build or publish a release whose commit is not on origin/main.
+  # Same rule as the shared main-only guard: a tag on an unmerged branch must
+  # never become an artifact. Runs first; build (and publish) depend on it.
+  main_guard:
+    name: Require release commit on origin/main
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check ancestry
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${RELEASE_TAG}^{commit}" >/dev/null; then
+            SHA="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          else
+            SHA="${GITHUB_SHA}"
+          fi
+          echo "release commit: ${SHA}"
+          git fetch --quiet --prune origin main
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "refusing: ${SHA} is not on origin/main; merge it first" >&2
+            exit 1
+          fi
+
   build:
+    needs: [main_guard]
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:

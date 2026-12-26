@@ -11,11 +11,15 @@
 #  4. Atomically swaps /usr/local/bin/rvault-sync-server (keeps the old one).
 #  5. Restarts the service and checks http://127.0.0.1:8787/health.
 #  6. Rolls back to the previous binary automatically if the check fails.
+#  7. Refuses any release whose tag commit is not an ancestor of origin/main
+#     (main-only guard; same rule as the shared scripts/main_guard.py).
 #
 # Usage: update.sh [--force] [--dry-run] [--skip-attestation]
+#        update.sh --check-main <tag>   (guard only, nothing installed)
 # Environment overrides: RVAULT_SYNC_UPDATE_REPO, RVAULT_SYNC_UPDATE_BIN,
 #   RVAULT_SYNC_UPDATE_SERVICE, RVAULT_SYNC_UPDATE_HEALTH_URL,
 #   RVAULT_SYNC_UPDATE_TARGET, RVAULT_SYNC_UPDATE_API_URL,
+#   RVAULT_SYNC_UPDATE_GITHUB_API,
 #   RVAULT_SYNC_UPDATE_ATTESTATION (default 1 = require `gh attestation verify`;
 #   0 = skip it, not recommended).
 set -euo pipefail
@@ -24,19 +28,23 @@ REPO="${RVAULT_SYNC_UPDATE_REPO:-mjoconr/rVaultSync}"
 BIN="${RVAULT_SYNC_UPDATE_BIN:-/usr/local/bin/rvault-sync-server}"
 SERVICE="${RVAULT_SYNC_UPDATE_SERVICE:-rvault-sync-server.service}"
 HEALTH_URL="${RVAULT_SYNC_UPDATE_HEALTH_URL:-http://127.0.0.1:8787/health}"
-API="${RVAULT_SYNC_UPDATE_API_URL:-https://api.github.com/repos/${REPO}/releases/latest}"
+GITHUB_API="${RVAULT_SYNC_UPDATE_GITHUB_API:-https://api.github.com}"
+API="${RVAULT_SYNC_UPDATE_API_URL:-${GITHUB_API}/repos/${REPO}/releases/latest}"
 ATTEST="${RVAULT_SYNC_UPDATE_ATTESTATION:-1}"
 
 FORCE=0
 DRY_RUN=0
-for arg in "$@"; do
-  case "$arg" in
+CHECK_MAIN=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --force) FORCE=1 ;;
     --dry-run) DRY_RUN=1 ;;
     --skip-attestation) ATTEST=0 ;;
+    --check-main) shift; CHECK_MAIN="${1:-}"; [ -n "$CHECK_MAIN" ] || { echo "--check-main needs a tag" >&2; exit 2; } ;;
     -h|--help) sed -n '2,/^set -/{/^set -/!p;}' "$0"; exit 0 ;;
-    *) echo "unknown option: $arg" >&2; exit 2 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
+  shift
 done
 
 log() { echo "rvault-sync-update: $*"; }
@@ -60,6 +68,43 @@ ASSET="rvault-sync-server-${TARGET}.tar.gz"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
+# Refuse a release tag whose commit is not on origin/main (GitHub compare API:
+# base=<tag sha>, head=main -> "ahead" or "identical" means the tag is merged).
+require_on_main() {
+  tag="$1"
+  api="${GITHUB_API}/repos/${REPO}"
+  curl -fsSL --retry 3 --max-time 60 \
+    -H "Accept: application/vnd.github+json" \
+    -H "User-Agent: rvault-sync-update" \
+    "$api/commits/${tag}" -o "$WORK/tag.json" 2>/dev/null \
+    || die "could not resolve release tag $tag via the GitHub API"
+  if command -v jq >/dev/null 2>&1; then
+    SHA="$(jq -r '.sha // empty' "$WORK/tag.json")"
+  else
+    SHA="$(grep -o '"sha": *"[0-9a-f]\{40\}"' "$WORK/tag.json" | head -1 | sed 's/.*"\([0-9a-f]\{40\}\)"$/\1/')"
+  fi
+  [ -n "$SHA" ] && [ "$SHA" != "null" ] || die "could not resolve release tag $tag to a commit"
+  curl -fsSL --retry 3 --max-time 60 \
+    -H "Accept: application/vnd.github+json" \
+    -H "User-Agent: rvault-sync-update" \
+    "$api/compare/${SHA}...main" -o "$WORK/compare.json" 2>/dev/null \
+    || die "could not compare ${tag} with main on the GitHub API"
+  if command -v jq >/dev/null 2>&1; then
+    STATUS="$(jq -r '.status // empty' "$WORK/compare.json")"
+  else
+    STATUS="$(grep -o '"status": *"[a-z]*"' "$WORK/compare.json" | head -1 | sed 's/.*"\([a-z]*\)"$/\1/')"
+  fi
+  case "$STATUS" in
+    ahead|identical) log "main-only OK: ${tag} (${SHA}) is on main" ;;
+    *) die "refusing: release ${tag} (${SHA}) is not on main (status: ${STATUS:-unknown}); merge it first" ;;
+  esac
+}
+
+if [ -n "$CHECK_MAIN" ]; then
+  require_on_main "$CHECK_MAIN"
+  exit 0
+fi
+
 log "checking ${API}"
 curl -fsSL --retry 3 --max-time 60 \
   -H "Accept: application/vnd.github+json" \
@@ -79,6 +124,7 @@ fi
 if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then die "no release tag found"; fi
 [ -n "$TAR_URL" ] || die "release $TAG has no asset named $ASSET"
 [ -n "$SUMS_URL" ] || die "release $TAG has no SHA256SUMS"
+require_on_main "$TAG"
 WANT="${TAG#v}"
 
 CURRENT=""
