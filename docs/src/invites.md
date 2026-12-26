@@ -28,4 +28,6 @@ sudo -u rvault-sync rvault-sync-server invite create --url https://sync.example.
 - The code goes to standard output. `--json` prints the code together with the url, vault id and token id.
 - In the [admin screen](tui.md), press **i**.
 
-The invite never contains a password or encryption key. It **does** contain the access token, so send it privately, like a password. You can cancel it later with `token revoke <token_id>`.
+The invite never contains a password or encryption key. It **does** contain the access token, so send it privately, like a password. You can cancel it later with `token revoke <token_id>`. The token issued this way is an **owner** token for the new vault.
+
+This administrator invite is separate from a **member invite** that a vault owner can mint from the app. See [Shared vaults](shared-vaults.md).

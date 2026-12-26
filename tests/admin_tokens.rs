@@ -145,6 +145,8 @@ fn admin_commands_refuse_to_create_a_new_database() {
         &["admin"],
         &["tui"],
         &["vault", "tag", VAULT_A, "--app", "rContact"],
+        &["creator-token", "list"],
+        &["creator-token", "create"],
     ] {
         let o = cli(&db, args);
         assert!(!o.status.success(), "{args:?}");

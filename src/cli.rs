@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use rvault_sync_server::invite::InvitePayload;
 use rvault_sync_server::store::{self, fmt_bytes, fmt_ts, NewToken};
 
-use crate::{InviteCmd, TokenCmd, VaultCmd};
+use crate::{CreatorTokenCmd, InviteCmd, TokenCmd, VaultCmd};
 
 fn opt_ts(t: Option<i64>) -> String {
     t.map_or_else(|| "-".into(), fmt_ts)
@@ -106,14 +106,15 @@ pub fn token(conn: &mut Connection, cmd: TokenCmd) -> Result<(), String> {
                 return Ok(());
             }
             println!(
-                "{:<16}  {:<38} {:<20} {:<20}  {:<20}  STATUS",
-                "TOKEN ID", "VAULT ID", "LABEL", "CREATED", "LAST USED"
+                "{:<16}  {:<38} {:<8} {:<20} {:<20}  {:<20}  STATUS",
+                "TOKEN ID", "VAULT ID", "ROLE", "LABEL", "CREATED", "LAST USED"
             );
             for t in toks {
                 println!(
-                    "{:<16}  {:<38} {:<20} {:<20}  {:<20}  {}",
+                    "{:<16}  {:<38} {:<8} {:<20} {:<20}  {:<20}  {}",
                     t.id,
                     t.vault_id,
+                    t.role.as_str(),
                     t.label,
                     fmt_ts(t.created_at),
                     opt_ts(t.last_used_at),
@@ -127,6 +128,7 @@ pub fn token(conn: &mut Connection, cmd: TokenCmd) -> Result<(), String> {
             label,
             app,
             note,
+            role,
         } => {
             // Validate the tag first so a bad --app never leaves a stray token.
             if let Some(a) = &app {
@@ -135,7 +137,9 @@ pub fn token(conn: &mut Connection, cmd: TokenCmd) -> Result<(), String> {
             if let Some(n) = &note {
                 store::clean_note(n).map_err(|e| e.to_string())?;
             }
-            let new = store::create_token(conn, &vault_id, &label).map_err(|e| e.to_string())?;
+            let role = store::TokenRole::parse(&role).map_err(|e| e.to_string())?;
+            let new = store::create_token_with_role(conn, &vault_id, &label, role)
+                .map_err(|e| e.to_string())?;
             if app.is_some() || note.is_some() {
                 store::set_vault_meta(conn, &vault_id, app.as_deref(), note.as_deref())
                     .map_err(|e| e.to_string())?;
@@ -155,6 +159,78 @@ pub fn token(conn: &mut Connection, cmd: TokenCmd) -> Result<(), String> {
             eprintln!(
                 "revoked token {} for vault {} — rejected from the next request on",
                 t.id, t.vault_id
+            );
+            Ok(())
+        }
+    }
+}
+
+pub fn creator_token(conn: &rusqlite::Connection, cmd: CreatorTokenCmd) -> Result<(), String> {
+    match cmd {
+        CreatorTokenCmd::List => {
+            let toks = store::list_creator_tokens(conn).map_err(|e| e.to_string())?;
+            if toks.is_empty() {
+                eprintln!("no creator tokens");
+                return Ok(());
+            }
+            println!(
+                "{:<16}  {:<20} {:<20}  {:<20}  {:<20}  {:>6}  STATUS",
+                "TOKEN ID", "LABEL", "CREATED", "LAST USED", "EXPIRES", "VAULTS"
+            );
+            for t in toks {
+                let quota = match t.max_vaults {
+                    Some(max) => format!("{}/{}", t.vaults_created, max),
+                    None => t.vaults_created.to_string(),
+                };
+                println!(
+                    "{:<16}  {:<20} {:<20}  {:<20}  {:<20}  {:>6}  {}",
+                    t.id,
+                    t.label,
+                    fmt_ts(t.created_at),
+                    opt_ts(t.last_used_at),
+                    opt_ts(t.expires_at),
+                    quota,
+                    if t.revoked_at.is_some() {
+                        "REVOKED"
+                    } else if t.is_active() {
+                        "ACTIVE"
+                    } else {
+                        "EXPIRED"
+                    }
+                );
+            }
+            Ok(())
+        }
+        CreatorTokenCmd::Create {
+            label,
+            expires_in_days,
+            max_vaults,
+        } => {
+            let expires_at = match expires_in_days {
+                Some(0) => return Err("expires-in-days must be at least 1".into()),
+                Some(days) => Some(store::now_ms() + i64::from(days) * 86_400_000),
+                None => None,
+            };
+            let new = store::create_creator_token(conn, &label, expires_at, max_vaults)
+                .map_err(|e| e.to_string())?;
+            let label = if new.info.label.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", new.info.label)
+            };
+            eprintln!("New creator token {}{label}:\n", new.info.id);
+            println!("{}", new.token.as_str());
+            eprintln!(
+                "\nCopy it now: it is stored only as a SHA-256 hash and cannot be shown again.\n\
+                 Give it only to a trusted device. That device can create vaults with POST /v1/vaults."
+            );
+            Ok(())
+        }
+        CreatorTokenCmd::Revoke { token_id } => {
+            let t = store::revoke_creator_token(conn, &token_id).map_err(|e| e.to_string())?;
+            eprintln!(
+                "revoked creator token {} — rejected from the next request on",
+                t.id
             );
             Ok(())
         }

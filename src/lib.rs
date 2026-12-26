@@ -32,8 +32,16 @@ pub mod invite;
 pub mod protocol;
 pub mod store;
 use events::{EventHub, Subscription, VaultEvent};
-use protocol::{Envelope, ErrorResponse, PullResponse, PushRequest, PushResponse, StoredEnvelope};
-pub use store::valid_id;
+use protocol::{
+    CreateInviteRequest, CreateInviteResponse, CreateVaultRequest, CreateVaultResponse, Envelope,
+    ErrorResponse, InviteMeta, ListInvitesResponse, ListTokensResponse, MintMemberRequest,
+    MintMemberResponse, PullResponse, PushRequest, PushResponse, RedeemInviteRequest,
+    RedeemInviteResponse, StoredEnvelope, TokenMeta,
+};
+pub use store::{valid_id, TokenRole};
+
+/// Max JSON body for provisioning / membership endpoints (not vault push).
+const ADMIN_BODY: usize = 16 * 1024;
 
 /// Max (and default) envelopes returned per pull page. Clients may ask for
 /// fewer with `&limit=` (clamped to `1..=PAGE_SIZE`).
@@ -153,6 +161,13 @@ impl AuthConfig {
         let global_ok = self.global.as_ref().is_some_and(|t| ct_eq(t, &d));
         vault_ok || global_ok
     }
+
+    /// True if `token` is a configured env/flag sync token (any vault or global).
+    fn matches_any(&self, token: &str) -> bool {
+        let d = digest(token);
+        self.global.as_ref().is_some_and(|t| ct_eq(t, &d))
+            || self.per_vault.values().any(|t| ct_eq(t, &d))
+    }
 }
 
 pub struct AppState {
@@ -261,6 +276,34 @@ pub fn router(state: SharedState) -> Router {
         .route("/v1/vaults/{vault_id}/push", post(push))
         .route("/v1/vaults/{vault_id}/pull", get(pull))
         .route("/v1/vaults/{vault_id}/events", get(events))
+        .route(
+            "/v1/vaults",
+            post(create_vault).layer(DefaultBodyLimit::max(ADMIN_BODY)),
+        )
+        .route(
+            "/v1/invites/redeem",
+            post(redeem_invite).layer(DefaultBodyLimit::max(ADMIN_BODY)),
+        )
+        .route(
+            "/v1/vaults/{vault_id}/tokens",
+            get(list_vault_tokens)
+                .post(mint_member_token)
+                .layer(DefaultBodyLimit::max(ADMIN_BODY)),
+        )
+        .route(
+            "/v1/vaults/{vault_id}/tokens/{token_id}/revoke",
+            post(revoke_member_token).layer(DefaultBodyLimit::max(ADMIN_BODY)),
+        )
+        .route(
+            "/v1/vaults/{vault_id}/invites",
+            get(list_vault_invites)
+                .post(mint_member_invite)
+                .layer(DefaultBodyLimit::max(ADMIN_BODY)),
+        )
+        .route(
+            "/v1/vaults/{vault_id}/invites/{invite_id}/revoke",
+            post(revoke_member_invite).layer(DefaultBodyLimit::max(ADMIN_BODY)),
+        )
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
@@ -298,6 +341,26 @@ fn internal<E: std::fmt::Display>(e: E) -> ApiError {
     )
 }
 
+fn bearer_token(headers: &HeaderMap) -> &str {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .unwrap_or("")
+}
+
+fn unauthorized() -> ApiError {
+    ApiError(StatusCode::UNAUTHORIZED, "unauthorized".into(), None)
+}
+
+fn forbidden() -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, "forbidden".into(), None)
+}
+
+fn bad_request(msg: &str) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, msg.into(), None)
+}
+
 /// Accept the request if the Bearer token is (a) an active SQLite-backed token
 /// issued for this exact vault, or (b) an env-configured
 /// `RVAULT_SYNC_TOKENS` / `RVAULT_SYNC_TOKEN` token. DB tokens are read
@@ -308,18 +371,9 @@ async fn authorize(
     vault_id: &str,
 ) -> Result<(), ApiError> {
     if !valid_id(vault_id) {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "invalid vault id".into(),
-            None,
-        ));
+        return Err(bad_request("invalid vault id"));
     }
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .unwrap_or("");
-    let unauthorized = || ApiError(StatusCode::UNAUTHORIZED, "unauthorized".into(), None);
+    let token = bearer_token(headers);
     if token.is_empty() {
         return Err(unauthorized());
     }
@@ -338,6 +392,71 @@ async fn authorize(
         Ok(())
     } else {
         Err(unauthorized())
+    }
+}
+
+/// Owner-only vault administration. Member tokens for this vault get **403**.
+/// Tokens for any other vault, creator tokens, and unknown tokens get **401**
+/// so a caller cannot probe whether another vault id exists.
+async fn authorize_owner(
+    state: &SharedState,
+    headers: &HeaderMap,
+    vault_id: &str,
+) -> Result<String, ApiError> {
+    if !valid_id(vault_id) {
+        return Err(bad_request("invalid vault id"));
+    }
+    let token = bearer_token(headers);
+    if token.is_empty() {
+        return Err(unauthorized());
+    }
+    let d = digest(token);
+    let st = Arc::clone(state);
+    let vault = vault_id.to_string();
+    let auth = run_blocking(move || {
+        let conn = st.db.lock().map_err(internal)?;
+        store::db_token_auth(&conn, &vault, &d).map_err(internal)
+    })
+    .await?;
+    if let Some(info) = auth {
+        return if info.role == TokenRole::Owner {
+            Ok(info.id)
+        } else {
+            Err(forbidden())
+        };
+    }
+    if state.auth.allows(vault_id, token) {
+        // Env/flag tokens can sync but cannot administer membership over HTTP.
+        return Err(forbidden());
+    }
+    Err(unauthorized())
+}
+
+fn admin_error(e: store::AdminError) -> ApiError {
+    match e {
+        store::AdminError::InvalidVaultId(_) => bad_request("invalid vault id"),
+        store::AdminError::InvalidMeta(_) | store::AdminError::InvalidRole(_) => {
+            bad_request("invalid request")
+        }
+        store::AdminError::VaultExists(_) => {
+            ApiError(StatusCode::CONFLICT, "vault already exists".into(), None)
+        }
+        store::AdminError::QuotaExceeded(_) | store::AdminError::LimitReached(_) => {
+            ApiError(StatusCode::FORBIDDEN, "forbidden".into(), None)
+        }
+        store::AdminError::Forbidden(_) => unauthorized(),
+        store::AdminError::TokenNotFound(_)
+        | store::AdminError::InviteNotFound(_)
+        | store::AdminError::VaultNotFound(_)
+        | store::AdminError::CreatorTokenNotFound(_) => {
+            ApiError(StatusCode::NOT_FOUND, "not found".into(), None)
+        }
+        store::AdminError::TokenAlreadyRevoked(_)
+        | store::AdminError::InviteAlreadyClosed(_)
+        | store::AdminError::CreatorTokenAlreadyRevoked(_) => {
+            ApiError(StatusCode::CONFLICT, "already closed".into(), None)
+        }
+        store::AdminError::Db(e) => internal(e),
     }
 }
 
@@ -627,6 +746,251 @@ fn push_db(
         accepted: req.envelopes.len(),
         latest_seq: latest,
     })
+}
+
+fn opt_label(label: Option<&str>) -> &str {
+    label.unwrap_or("")
+}
+
+/// `POST /v1/vaults` — creator token provisions a vault and receives an owner token.
+async fn create_vault(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    body: Option<Json<CreateVaultRequest>>,
+) -> Result<(StatusCode, Json<CreateVaultResponse>), ApiError> {
+    let token = bearer_token(&headers);
+    if token.is_empty() {
+        return Err(unauthorized());
+    }
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    if let Some(id) = req.vault_id.as_deref() {
+        if !id.trim().is_empty() && !valid_id(id.trim()) {
+            return Err(bad_request("invalid vault id"));
+        }
+    }
+    let d = digest(token);
+    let presented = token.to_string();
+    let st = Arc::clone(&state);
+    let created = run_blocking(move || {
+        let mut conn = st.db.lock().map_err(internal)?;
+        if let Some(creator) = store::creator_token_auth(&conn, &d).map_err(internal)? {
+            let (vault_id, owner) = store::provision_vault(
+                &mut conn,
+                &creator.id,
+                req.vault_id.as_deref(),
+                opt_label(req.label.as_deref()),
+            )
+            .map_err(admin_error)?;
+            return Ok(CreateVaultResponse {
+                vault_id,
+                token: owner.token.to_string(),
+                token_id: owner.info.id,
+                role: owner.info.role.as_str().to_string(),
+                label: owner.info.label,
+            });
+        }
+        let vault_tok = store::any_vault_token_matches(&conn, &d).map_err(internal)?;
+        drop(conn);
+        if vault_tok || st.auth.matches_any(&presented) {
+            Err(forbidden())
+        } else {
+            Err(unauthorized())
+        }
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// `POST /v1/invites/redeem` — one-time member invite → member sync token.
+async fn redeem_invite(
+    State(state): State<SharedState>,
+    Json(req): Json<RedeemInviteRequest>,
+) -> Result<Json<RedeemInviteResponse>, ApiError> {
+    if req.code.trim().is_empty() {
+        return Err(unauthorized());
+    }
+    let st = Arc::clone(&state);
+    run_blocking(move || {
+        let mut conn = st.db.lock().map_err(internal)?;
+        let (vault_id, member) =
+            store::redeem_member_invite(&mut conn, &req.code, req.label.as_deref())
+                .map_err(admin_error)?;
+        Ok(Json(RedeemInviteResponse {
+            vault_id,
+            token: member.token.to_string(),
+            token_id: member.info.id,
+            role: member.info.role.as_str().to_string(),
+            label: member.info.label,
+        }))
+    })
+    .await
+}
+
+async fn list_vault_tokens(
+    State(state): State<SharedState>,
+    UrlPath(vault_id): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<ListTokensResponse>, ApiError> {
+    authorize_owner(&state, &headers, &vault_id).await?;
+    let st = Arc::clone(&state);
+    run_blocking(move || {
+        let conn = st.db.lock().map_err(internal)?;
+        let tokens = store::list_tokens(&conn, Some(&vault_id))
+            .map_err(admin_error)?
+            .into_iter()
+            .map(|t| TokenMeta {
+                id: t.id,
+                label: t.label,
+                role: t.role.as_str().to_string(),
+                created_at: t.created_at,
+                last_used_at: t.last_used_at,
+                revoked_at: t.revoked_at,
+            })
+            .collect();
+        Ok(Json(ListTokensResponse { tokens }))
+    })
+    .await
+}
+
+async fn mint_member_token(
+    State(state): State<SharedState>,
+    UrlPath(vault_id): UrlPath<String>,
+    headers: HeaderMap,
+    body: Option<Json<MintMemberRequest>>,
+) -> Result<(StatusCode, Json<MintMemberResponse>), ApiError> {
+    authorize_owner(&state, &headers, &vault_id).await?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let st = Arc::clone(&state);
+    run_blocking(move || {
+        let conn = st.db.lock().map_err(internal)?;
+        let new = store::mint_member_token(&conn, &vault_id, opt_label(req.label.as_deref()))
+            .map_err(admin_error)?;
+        Ok((
+            StatusCode::CREATED,
+            Json(MintMemberResponse {
+                vault_id,
+                token: new.token.to_string(),
+                token_id: new.info.id,
+                role: new.info.role.as_str().to_string(),
+                label: new.info.label,
+            }),
+        ))
+    })
+    .await
+}
+
+async fn revoke_member_token(
+    State(state): State<SharedState>,
+    UrlPath((vault_id, token_id)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<TokenMeta>, ApiError> {
+    authorize_owner(&state, &headers, &vault_id).await?;
+    if !valid_id(&token_id) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not found".into(), None));
+    }
+    let st = Arc::clone(&state);
+    run_blocking(move || {
+        let conn = st.db.lock().map_err(internal)?;
+        let t = store::revoke_member_token(&conn, &vault_id, &token_id).map_err(admin_error)?;
+        Ok(Json(TokenMeta {
+            id: t.id,
+            label: t.label,
+            role: t.role.as_str().to_string(),
+            created_at: t.created_at,
+            last_used_at: t.last_used_at,
+            revoked_at: t.revoked_at,
+        }))
+    })
+    .await
+}
+
+async fn mint_member_invite(
+    State(state): State<SharedState>,
+    UrlPath(vault_id): UrlPath<String>,
+    headers: HeaderMap,
+    body: Option<Json<CreateInviteRequest>>,
+) -> Result<(StatusCode, Json<CreateInviteResponse>), ApiError> {
+    let owner_id = authorize_owner(&state, &headers, &vault_id).await?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let ttl_ms = match req.expires_in_secs {
+        Some(secs) if secs > 0 => Some(secs.saturating_mul(1000)),
+        Some(_) => return Err(bad_request("invalid request")),
+        None => None,
+    };
+    let st = Arc::clone(&state);
+    run_blocking(move || {
+        let conn = st.db.lock().map_err(internal)?;
+        let invite = store::create_member_invite(
+            &conn,
+            &vault_id,
+            opt_label(req.label.as_deref()),
+            ttl_ms,
+            &owner_id,
+        )
+        .map_err(admin_error)?;
+        Ok((
+            StatusCode::CREATED,
+            Json(CreateInviteResponse {
+                invite_id: invite.info.id,
+                vault_id: invite.info.vault_id,
+                code: invite.code.to_string(),
+                expires_at: invite.info.expires_at,
+                label: invite.info.label,
+            }),
+        ))
+    })
+    .await
+}
+
+async fn list_vault_invites(
+    State(state): State<SharedState>,
+    UrlPath(vault_id): UrlPath<String>,
+    headers: HeaderMap,
+) -> Result<Json<ListInvitesResponse>, ApiError> {
+    authorize_owner(&state, &headers, &vault_id).await?;
+    let st = Arc::clone(&state);
+    run_blocking(move || {
+        let conn = st.db.lock().map_err(internal)?;
+        let invites = store::list_member_invites(&conn, &vault_id)
+            .map_err(admin_error)?
+            .into_iter()
+            .map(|i| InviteMeta {
+                id: i.id,
+                label: i.label,
+                created_at: i.created_at,
+                expires_at: i.expires_at,
+                redeemed_at: i.redeemed_at,
+                revoked_at: i.revoked_at,
+            })
+            .collect();
+        Ok(Json(ListInvitesResponse { invites }))
+    })
+    .await
+}
+
+async fn revoke_member_invite(
+    State(state): State<SharedState>,
+    UrlPath((vault_id, invite_id)): UrlPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<InviteMeta>, ApiError> {
+    authorize_owner(&state, &headers, &vault_id).await?;
+    if !valid_id(&invite_id) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "not found".into(), None));
+    }
+    let st = Arc::clone(&state);
+    run_blocking(move || {
+        let conn = st.db.lock().map_err(internal)?;
+        let i = store::revoke_member_invite(&conn, &vault_id, &invite_id).map_err(admin_error)?;
+        Ok(Json(InviteMeta {
+            id: i.id,
+            label: i.label,
+            created_at: i.created_at,
+            expires_at: i.expires_at,
+            redeemed_at: i.redeemed_at,
+            revoked_at: i.revoked_at,
+        }))
+    })
+    .await
 }
 
 #[cfg(test)]

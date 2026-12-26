@@ -4,7 +4,7 @@
 sudo -u rvault-sync rvault-sync-server admin     # alias: tui
 ```
 
-This opens an interactive screen, suitable for SSH, showing every vault with its app label, number of records, size, last sync, active tokens and note, plus the tokens of the selected vault.
+This opens an interactive screen, suitable for SSH, showing every vault with its app label, number of records, size, last sync, active tokens and note, plus the tokens of the selected vault (including each token's owner or member role).
 
 | Key | Action |
 |---|---|

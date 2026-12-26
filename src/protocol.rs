@@ -61,6 +61,116 @@ pub struct ErrorResponse {
     pub latest_seq: Option<i64>,
 }
 
+/// `POST /v1/vaults` — provision a vault with a creator token.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateVaultRequest {
+    /// Optional client-supplied vault id (1–128 chars of `A-Z a-z 0-9 - _`).
+    /// When omitted the server generates a UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_id: Option<String>,
+    /// Optional label stored on the issued owner token (e.g. `"Alice's iPhone"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Owner credentials returned once when a vault is provisioned.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateVaultResponse {
+    pub vault_id: String,
+    pub token: String,
+    pub token_id: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+/// `POST /v1/vaults/{vault_id}/invites` — mint a one-time member invite.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateInviteRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Lifetime in seconds (60 … 30 days). Default: 7 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateInviteResponse {
+    pub invite_id: String,
+    pub vault_id: String,
+    pub code: String,
+    pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+/// `POST /v1/invites/redeem` — exchange a member invite for a member token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemInviteRequest {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemInviteResponse {
+    pub vault_id: String,
+    pub token: String,
+    pub token_id: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+/// `POST /v1/vaults/{vault_id}/tokens` — mint a member token directly.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MintMemberRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintMemberResponse {
+    pub vault_id: String,
+    pub token: String,
+    pub token_id: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+/// Token metadata returned to a vault owner (never the secret).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenMeta {
+    pub id: String,
+    pub label: String,
+    pub role: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListTokensResponse {
+    pub tokens: Vec<TokenMeta>,
+}
+
+/// Member-invite metadata (never the code).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteMeta {
+    pub id: String,
+    pub label: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub redeemed_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListInvitesResponse {
+    pub invites: Vec<InviteMeta>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

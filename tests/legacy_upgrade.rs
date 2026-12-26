@@ -84,8 +84,15 @@ async fn legacy_rcontact_database_upgrades_in_place() {
     let conn = open_db(&db).unwrap();
     assert_eq!(
         tables(&db),
-        vec!["envelopes", "vault_meta", "vault_tokens"],
-        "migration only adds vault_meta"
+        vec![
+            "creator_tokens",
+            "creator_vaults",
+            "envelopes",
+            "member_invites",
+            "vault_meta",
+            "vault_tokens",
+        ],
+        "migration adds vault_meta, roles, creator tokens and member invites"
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -137,6 +144,7 @@ async fn legacy_rcontact_database_upgrades_in_place() {
     assert_eq!(v[0].active_tokens, 1);
     let t = store::list_tokens(&admin, Some(VAULT)).unwrap();
     assert_eq!(t[0].label, "Laptop");
+    assert_eq!(t[0].role, store::TokenRole::Owner);
     assert!(t[0].last_used_at.is_some(), "legacy token use recorded");
 
     // …and can be tagged without touching tokens or envelopes.

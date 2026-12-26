@@ -19,7 +19,20 @@ use zeroize::Zeroizing;
 /// sync client doesn't turn every request into a write.
 const LAST_USED_GRANULARITY_MS: i64 = 60_000;
 
-/// Errors from admin operations (CLI / TUI).
+/// Default lifetime of a member invite (7 days).
+pub const DEFAULT_INVITE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Shortest member-invite lifetime (1 minute).
+pub const MIN_INVITE_TTL_MS: i64 = 60_000;
+/// Longest member-invite lifetime (30 days).
+pub const MAX_INVITE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// Max active (non-revoked) member tokens on one vault.
+pub const MAX_MEMBER_TOKENS_PER_VAULT: i64 = 64;
+/// Max unredeemed, unexpired member invites on one vault.
+pub const MAX_OPEN_INVITES_PER_VAULT: i64 = 32;
+/// Prefix of a vault-scoped member invite code.
+pub const MEMBER_INVITE_PREFIX: &str = "rvault-join:v1:";
+
+/// Errors from admin operations (CLI / TUI) and provisioning.
 #[derive(Debug)]
 pub enum AdminError {
     InvalidVaultId(String),
@@ -27,6 +40,15 @@ pub enum AdminError {
     TokenAlreadyRevoked(String),
     VaultNotFound(String),
     InvalidMeta(String),
+    InvalidRole(String),
+    CreatorTokenNotFound(String),
+    CreatorTokenAlreadyRevoked(String),
+    InviteNotFound(String),
+    InviteAlreadyClosed(String),
+    VaultExists(String),
+    QuotaExceeded(String),
+    LimitReached(String),
+    Forbidden(String),
     Db(rusqlite::Error),
 }
 
@@ -40,6 +62,17 @@ impl std::fmt::Display for AdminError {
             Self::TokenAlreadyRevoked(t) => write!(f, "token {t} is already revoked"),
             Self::VaultNotFound(v) => write!(f, "no vault {v:?} on this server"),
             Self::InvalidMeta(m) => write!(f, "{m}"),
+            Self::InvalidRole(r) => write!(f, "invalid role {r:?} (want owner or member)"),
+            Self::CreatorTokenNotFound(t) => write!(f, "no creator token with id {t:?}"),
+            Self::CreatorTokenAlreadyRevoked(t) => {
+                write!(f, "creator token {t} is already revoked")
+            }
+            Self::InviteNotFound(t) => write!(f, "no member invite with id {t:?}"),
+            Self::InviteAlreadyClosed(t) => {
+                write!(f, "member invite {t} is already redeemed or revoked")
+            }
+            Self::VaultExists(v) => write!(f, "vault {v:?} already exists"),
+            Self::QuotaExceeded(m) | Self::LimitReached(m) | Self::Forbidden(m) => write!(f, "{m}"),
             Self::Db(e) => write!(f, "database error: {e}"),
         }
     }
@@ -63,7 +96,7 @@ pub fn valid_id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-pub(crate) fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -99,10 +132,58 @@ pub(crate) fn token_digest(token: &str) -> [u8; 32] {
 pub const MAX_APP_LEN: usize = 32;
 /// Max length (chars) of a vault's `note`.
 pub const MAX_NOTE_LEN: usize = 200;
+/// Max length (chars) of a token or invite label.
+pub const MAX_LABEL_LEN: usize = 200;
 
-/// Create the `vault_tokens` and `vault_meta` tables if missing. Idempotent
-/// and purely additive, so it is safe on databases written by
-/// `rcontact-sync-server` v0.2/v0.3 and `rvaultwiki-sync-server`.
+/// Per-vault capability of a database sync token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenRole {
+    /// Sync plus mint/list/revoke members and member invites for this vault.
+    Owner,
+    /// Sync only, on this vault.
+    Member,
+}
+
+impl TokenRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Member => "member",
+        }
+    }
+
+    pub fn parse(s: &str) -> AdminResult<Self> {
+        match s.trim() {
+            "owner" => Ok(Self::Owner),
+            "member" => Ok(Self::Member),
+            other => Err(AdminError::InvalidRole(other.to_string())),
+        }
+    }
+}
+
+impl std::fmt::Display for TokenRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(names.iter().any(|n| n == column))
+}
+
+/// Create the `vault_tokens` and `vault_meta` tables if missing, add the
+/// `role` column on older databases, and create creator-token / member-invite
+/// tables. Idempotent and purely additive, so it is safe on databases written
+/// by `rcontact-sync-server` v0.2/v0.3 and `rvaultwiki-sync-server`.
+///
+/// Existing vault tokens receive `role = owner`: they were issued by the
+/// server administrator (or an admin invite) to the vault's primary user, and
+/// defaulting them to owner keeps sync working while letting that user share
+/// the vault without another SSH step.
 pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS vault_tokens (
@@ -112,7 +193,8 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              token_hash TEXT NOT NULL UNIQUE,
              created_at INTEGER NOT NULL,
              last_used_at INTEGER,
-             revoked_at INTEGER
+             revoked_at INTEGER,
+             role TEXT NOT NULL DEFAULT 'owner'
          );
          CREATE INDEX IF NOT EXISTS idx_tokens_vault ON vault_tokens(vault_id, revoked_at);
          CREATE TABLE IF NOT EXISTS vault_meta (
@@ -120,8 +202,44 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              app TEXT NOT NULL DEFAULT '',
              note TEXT NOT NULL DEFAULT '',
              updated_at INTEGER NOT NULL DEFAULT 0
-         );",
-    )
+         );
+         CREATE TABLE IF NOT EXISTS creator_tokens (
+             id TEXT PRIMARY KEY,
+             label TEXT NOT NULL DEFAULT '',
+             token_hash TEXT NOT NULL UNIQUE,
+             created_at INTEGER NOT NULL,
+             last_used_at INTEGER,
+             revoked_at INTEGER,
+             expires_at INTEGER,
+             max_vaults INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS creator_vaults (
+             vault_id TEXT PRIMARY KEY,
+             creator_id TEXT NOT NULL,
+             created_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_creator_vaults_creator ON creator_vaults(creator_id);
+         CREATE TABLE IF NOT EXISTS member_invites (
+             id TEXT PRIMARY KEY,
+             vault_id TEXT NOT NULL,
+             label TEXT NOT NULL DEFAULT '',
+             code_hash TEXT NOT NULL UNIQUE,
+             created_at INTEGER NOT NULL,
+             expires_at INTEGER NOT NULL,
+             redeemed_at INTEGER,
+             revoked_at INTEGER,
+             created_by TEXT NOT NULL DEFAULT ''
+         );
+         CREATE INDEX IF NOT EXISTS idx_member_invites_vault
+             ON member_invites(vault_id, redeemed_at, revoked_at);",
+    )?;
+    if !table_has_column(conn, "vault_tokens", "role")? {
+        conn.execute(
+            "ALTER TABLE vault_tokens ADD COLUMN role TEXT NOT NULL DEFAULT 'owner'",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 /// One row of `vault_tokens` (never includes the token itself).
@@ -133,6 +251,81 @@ pub struct TokenInfo {
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    pub role: TokenRole,
+}
+
+/// One row of `creator_tokens` (never includes the token itself).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatorTokenInfo {
+    pub id: String,
+    pub label: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub max_vaults: Option<i64>,
+    pub vaults_created: i64,
+}
+
+impl CreatorTokenInfo {
+    pub fn is_active(&self) -> bool {
+        self.revoked_at.is_none() && self.expires_at.is_none_or(|e| e > now_ms())
+    }
+}
+
+/// A freshly issued creator token. `token` is the only copy of the plaintext.
+pub struct NewCreatorToken {
+    pub info: CreatorTokenInfo,
+    pub token: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for NewCreatorToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewCreatorToken")
+            .field("info", &self.info)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// One row of `member_invites` (never includes the invite code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberInviteInfo {
+    pub id: String,
+    pub vault_id: String,
+    pub label: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub redeemed_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+impl MemberInviteInfo {
+    pub fn is_open(&self) -> bool {
+        self.redeemed_at.is_none() && self.revoked_at.is_none() && self.expires_at > now_ms()
+    }
+}
+
+/// A freshly minted member invite. `code` is the only copy of the plaintext.
+pub struct NewMemberInvite {
+    pub info: MemberInviteInfo,
+    pub code: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for NewMemberInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewMemberInvite")
+            .field("info", &self.info)
+            .field("code", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Result of matching a presented Bearer token against `vault_tokens`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DbTokenAuth {
+    pub id: String,
+    pub role: TokenRole,
 }
 
 impl TokenInfo {
@@ -181,38 +374,75 @@ fn check_vault(vault_id: &str) -> AdminResult<()> {
     }
 }
 
-fn insert_token(conn: &Connection, vault_id: &str, label: &str) -> AdminResult<NewToken> {
+/// Normalise a token / invite label: trimmed, no control characters, ≤ 200 chars.
+pub fn clean_label(label: &str) -> AdminResult<String> {
+    let label = label.trim();
+    if label.chars().count() > MAX_LABEL_LEN || label.chars().any(char::is_control) {
+        return Err(AdminError::InvalidMeta(format!(
+            "invalid label (up to {MAX_LABEL_LEN} chars, no control characters)"
+        )));
+    }
+    Ok(label.to_string())
+}
+
+fn random_hex32() -> Zeroizing<String> {
     let mut raw = Zeroizing::new([0u8; 32]);
     sys_rng().fill_bytes(raw.as_mut());
-    let token = Zeroizing::new(to_hex(raw.as_ref()));
+    Zeroizing::new(to_hex(raw.as_ref()))
+}
+
+fn random_id() -> String {
     let mut id_raw = [0u8; 8];
     sys_rng().fill_bytes(&mut id_raw);
+    to_hex(&id_raw)
+}
+
+fn insert_token(
+    conn: &Connection,
+    vault_id: &str,
+    label: &str,
+    role: TokenRole,
+) -> AdminResult<NewToken> {
+    let token = random_hex32();
     let info = TokenInfo {
-        id: to_hex(&id_raw),
+        id: random_id(),
         vault_id: vault_id.to_string(),
-        label: label.trim().to_string(),
+        label: clean_label(label)?,
         created_at: now_ms(),
         last_used_at: None,
         revoked_at: None,
+        role,
     };
     conn.execute(
-        "INSERT INTO vault_tokens (id, vault_id, label, token_hash, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO vault_tokens (id, vault_id, label, token_hash, created_at, role)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             info.id,
             info.vault_id,
             info.label,
             to_hex(&token_digest(&token)),
-            info.created_at
+            info.created_at,
+            info.role.as_str()
         ],
     )?;
     Ok(NewToken { info, token })
 }
 
-/// Issue a new token for `vault_id` (the vault need not have synced yet).
+/// Issue a new **owner** token for `vault_id` (the vault need not have synced yet).
+/// Admin-issued tokens default to owner so existing CLI / TUI behaviour is unchanged.
 pub fn create_token(conn: &Connection, vault_id: &str, label: &str) -> AdminResult<NewToken> {
+    create_token_with_role(conn, vault_id, label, TokenRole::Owner)
+}
+
+/// Issue a new token for `vault_id` with an explicit role.
+pub fn create_token_with_role(
+    conn: &Connection,
+    vault_id: &str,
+    label: &str,
+    role: TokenRole,
+) -> AdminResult<NewToken> {
     check_vault(vault_id)?;
-    insert_token(conn, vault_id, label)
+    insert_token(conn, vault_id, label, role)
 }
 
 /// OS entropy source (infallible wrapper: a failing OS RNG aborts via panic).
@@ -257,7 +487,7 @@ pub fn create_invite(
     }
     let vault_id = uuid_v4();
     let tx = conn.transaction()?;
-    let new = insert_token(&tx, &vault_id, label.unwrap_or(""))?;
+    let new = insert_token(&tx, &vault_id, label.unwrap_or(""), TokenRole::Owner)?;
     if app.is_some() || label.is_some() {
         set_vault_meta(&tx, &vault_id, app, label)?;
     }
@@ -290,7 +520,7 @@ pub fn rotate_token(
         "UPDATE vault_tokens SET revoked_at = ?2 WHERE vault_id = ?1 AND revoked_at IS NULL",
         params![vault_id, now_ms()],
     )?;
-    let new = insert_token(&tx, vault_id, &label)?;
+    let new = insert_token(&tx, vault_id, &label, TokenRole::Owner)?;
     tx.commit()?;
     Ok((new, revoked))
 }
@@ -310,6 +540,8 @@ pub fn revoke_token(conn: &Connection, token_id: &str) -> AdminResult<TokenInfo>
 }
 
 fn row_to_token(r: &rusqlite::Row<'_>) -> rusqlite::Result<TokenInfo> {
+    let role_s: String = r.get(6)?;
+    let role = TokenRole::parse(&role_s).unwrap_or(TokenRole::Member);
     Ok(TokenInfo {
         id: r.get(0)?,
         vault_id: r.get(1)?,
@@ -317,10 +549,11 @@ fn row_to_token(r: &rusqlite::Row<'_>) -> rusqlite::Result<TokenInfo> {
         created_at: r.get(3)?,
         last_used_at: r.get(4)?,
         revoked_at: r.get(5)?,
+        role,
     })
 }
 
-const TOKEN_COLS: &str = "id, vault_id, label, created_at, last_used_at, revoked_at";
+const TOKEN_COLS: &str = "id, vault_id, label, created_at, last_used_at, revoked_at, role";
 
 pub fn get_token(conn: &Connection, token_id: &str) -> AdminResult<Option<TokenInfo>> {
     Ok(conn
@@ -488,23 +721,44 @@ pub fn delete_vault(conn: &mut Connection, vault_id: &str) -> AdminResult<(usize
         "DELETE FROM vault_meta WHERE vault_id = ?1",
         params![vault_id],
     )?;
-    if envs == 0 && toks == 0 && meta == 0 {
+    let invites = tx.execute(
+        "DELETE FROM member_invites WHERE vault_id = ?1",
+        params![vault_id],
+    )?;
+    tx.execute(
+        "DELETE FROM creator_vaults WHERE vault_id = ?1",
+        params![vault_id],
+    )?;
+    if envs == 0 && toks == 0 && meta == 0 && invites == 0 {
         return Err(AdminError::VaultNotFound(vault_id.to_string()));
     }
     tx.commit()?;
     Ok((envs, toks))
 }
 
-/// HTTP auth: does `digest` match an active DB token for `vault_id`?
+fn touch_last_used(conn: &Connection, table: &str, id: &str, last: Option<i64>) {
+    let now = now_ms();
+    if last.is_none_or(|l| now - l >= LAST_USED_GRANULARITY_MS) {
+        // Best effort: a busy DB must not turn a valid token into a 500.
+        if let Err(e) = conn.execute(
+            &format!("UPDATE {table} SET last_used_at = ?2 WHERE id = ?1"),
+            params![id, now],
+        ) {
+            tracing::warn!("could not record token use: {e}");
+        }
+    }
+}
+
+/// HTTP auth: match `digest` against an active DB token for `vault_id`.
 /// Every active hash for the vault is compared in constant time.
-pub(crate) fn db_token_allows(
+pub(crate) fn db_token_auth(
     conn: &Connection,
     vault_id: &str,
     digest: &[u8; 32],
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<DbTokenAuth>> {
     use subtle::ConstantTimeEq;
     let mut stmt = conn.prepare_cached(
-        "SELECT id, token_hash, last_used_at FROM vault_tokens
+        "SELECT id, token_hash, last_used_at, role FROM vault_tokens
          WHERE vault_id = ?1 AND revoked_at IS NULL",
     )?;
     let rows = stmt
@@ -513,12 +767,214 @@ pub(crate) fn db_token_allows(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<i64>>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let mut matched: Option<(String, Option<i64>, TokenRole)> = None;
+    for (id, hash, last, role_s) in rows {
+        let Some(stored) = from_hex32(&hash) else {
+            continue;
+        };
+        if bool::from(stored.ct_eq(digest)) && matched.is_none() {
+            let role = TokenRole::parse(&role_s).unwrap_or(TokenRole::Member);
+            matched = Some((id, last, role));
+        }
+    }
+    let Some((id, last, role)) = matched else {
+        return Ok(None);
+    };
+    touch_last_used(conn, "vault_tokens", &id, last);
+    Ok(Some(DbTokenAuth { id, role }))
+}
+
+/// HTTP auth: does `digest` match an active DB token for `vault_id`?
+pub(crate) fn db_token_allows(
+    conn: &Connection,
+    vault_id: &str,
+    digest: &[u8; 32],
+) -> rusqlite::Result<bool> {
+    Ok(db_token_auth(conn, vault_id, digest)?.is_some())
+}
+
+/// True if `digest` matches any active vault sync token (any vault). Used so
+/// `POST /v1/vaults` can answer 403 for a vault token and 401 for garbage.
+pub(crate) fn any_vault_token_matches(
+    conn: &Connection,
+    digest: &[u8; 32],
+) -> rusqlite::Result<bool> {
+    use subtle::ConstantTimeEq;
+    let mut stmt =
+        conn.prepare_cached("SELECT token_hash FROM vault_tokens WHERE revoked_at IS NULL")?;
+    let hashes = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut found = false;
+    for hash in hashes {
+        let Some(stored) = from_hex32(&hash) else {
+            continue;
+        };
+        if bool::from(stored.ct_eq(digest)) {
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+fn vault_occupied(conn: &Connection, vault_id: &str) -> AdminResult<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT
+             (SELECT COUNT(*) FROM envelopes WHERE vault_id = ?1) +
+             (SELECT COUNT(*) FROM vault_tokens WHERE vault_id = ?1) +
+             (SELECT COUNT(*) FROM vault_meta WHERE vault_id = ?1) +
+             (SELECT COUNT(*) FROM member_invites WHERE vault_id = ?1) +
+             (SELECT COUNT(*) FROM creator_vaults WHERE vault_id = ?1)",
+        params![vault_id],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+fn count_active_members(conn: &Connection, vault_id: &str) -> AdminResult<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM vault_tokens
+         WHERE vault_id = ?1 AND revoked_at IS NULL AND role = 'member'",
+        params![vault_id],
+        |r| r.get(0),
+    )?)
+}
+
+fn count_open_invites(conn: &Connection, vault_id: &str) -> AdminResult<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM member_invites
+         WHERE vault_id = ?1 AND redeemed_at IS NULL AND revoked_at IS NULL AND expires_at > ?2",
+        params![vault_id, now_ms()],
+        |r| r.get(0),
+    )?)
+}
+
+fn row_to_creator(r: &rusqlite::Row<'_>) -> rusqlite::Result<CreatorTokenInfo> {
+    Ok(CreatorTokenInfo {
+        id: r.get(0)?,
+        label: r.get(1)?,
+        created_at: r.get(2)?,
+        last_used_at: r.get(3)?,
+        revoked_at: r.get(4)?,
+        expires_at: r.get(5)?,
+        max_vaults: r.get(6)?,
+        vaults_created: r.get(7)?,
+    })
+}
+
+const CREATOR_COLS: &str =
+    "c.id, c.label, c.created_at, c.last_used_at, c.revoked_at, c.expires_at, c.max_vaults,
+     (SELECT COUNT(*) FROM creator_vaults v WHERE v.creator_id = c.id)";
+
+/// Issue a creator token. Optional `expires_at` (Unix ms) and `max_vaults` quota.
+pub fn create_creator_token(
+    conn: &Connection,
+    label: &str,
+    expires_at: Option<i64>,
+    max_vaults: Option<i64>,
+) -> AdminResult<NewCreatorToken> {
+    if let Some(n) = max_vaults {
+        if n < 1 {
+            return Err(AdminError::InvalidMeta(
+                "max vaults must be at least 1".into(),
+            ));
+        }
+    }
+    if let Some(exp) = expires_at {
+        if exp <= now_ms() {
+            return Err(AdminError::InvalidMeta(
+                "creator token expiry must be in the future".into(),
+            ));
+        }
+    }
+    let token = random_hex32();
+    let id = random_id();
+    let created_at = now_ms();
+    let label = clean_label(label)?;
+    conn.execute(
+        "INSERT INTO creator_tokens (id, label, token_hash, created_at, expires_at, max_vaults)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            id,
+            label,
+            to_hex(&token_digest(&token)),
+            created_at,
+            expires_at,
+            max_vaults
+        ],
+    )?;
+    let info = get_creator_token(conn, &id)?.expect("just inserted");
+    Ok(NewCreatorToken { info, token })
+}
+
+pub fn get_creator_token(conn: &Connection, id: &str) -> AdminResult<Option<CreatorTokenInfo>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {CREATOR_COLS} FROM creator_tokens c WHERE c.id = ?1"),
+            params![id],
+            row_to_creator,
+        )
+        .optional()?)
+}
+
+/// All creator tokens: active first, newest first. Never includes secrets.
+pub fn list_creator_tokens(conn: &Connection) -> AdminResult<Vec<CreatorTokenInfo>> {
+    let sql = format!(
+        "SELECT {CREATOR_COLS} FROM creator_tokens c
+         ORDER BY c.revoked_at IS NOT NULL, c.created_at DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map([], row_to_creator)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn revoke_creator_token(conn: &Connection, id: &str) -> AdminResult<CreatorTokenInfo> {
+    let info =
+        get_creator_token(conn, id)?.ok_or_else(|| AdminError::CreatorTokenNotFound(id.into()))?;
+    if info.revoked_at.is_some() {
+        return Err(AdminError::CreatorTokenAlreadyRevoked(info.id));
+    }
+    conn.execute(
+        "UPDATE creator_tokens SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+        params![id, now_ms()],
+    )?;
+    Ok(get_creator_token(conn, id)?.unwrap_or(info))
+}
+
+/// Match a presented Bearer token against active, unexpired creator tokens.
+pub(crate) fn creator_token_auth(
+    conn: &Connection,
+    digest: &[u8; 32],
+) -> rusqlite::Result<Option<CreatorTokenInfo>> {
+    use subtle::ConstantTimeEq;
+    let now = now_ms();
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, token_hash, last_used_at, expires_at FROM creator_tokens
+         WHERE revoked_at IS NULL",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
     let mut matched: Option<(String, Option<i64>)> = None;
-    for (id, hash, last) in rows {
+    for (id, hash, last, expires) in rows {
+        if expires.is_some_and(|e| e <= now) {
+            continue;
+        }
         let Some(stored) = from_hex32(&hash) else {
             continue;
         };
@@ -527,19 +983,282 @@ pub(crate) fn db_token_allows(
         }
     }
     let Some((id, last)) = matched else {
-        return Ok(false);
+        return Ok(None);
     };
-    let now = now_ms();
-    if last.is_none_or(|l| now - l >= LAST_USED_GRANULARITY_MS) {
-        // Best effort: a busy DB must not turn a valid token into a 500.
-        if let Err(e) = conn.execute(
-            "UPDATE vault_tokens SET last_used_at = ?2 WHERE id = ?1",
-            params![id, now],
-        ) {
-            tracing::warn!("could not record token use: {e}");
+    touch_last_used(conn, "creator_tokens", &id, last);
+    match get_creator_token(conn, &id) {
+        Ok(v) => Ok(v),
+        Err(AdminError::Db(e)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Provision a new vault for a creator token and issue its owner sync token.
+pub fn provision_vault(
+    conn: &mut Connection,
+    creator_id: &str,
+    vault_id: Option<&str>,
+    label: &str,
+) -> AdminResult<(String, NewToken)> {
+    let creator = get_creator_token(conn, creator_id)?
+        .ok_or_else(|| AdminError::CreatorTokenNotFound(creator_id.into()))?;
+    if !creator.is_active() {
+        return Err(AdminError::Forbidden("creator token is not active".into()));
+    }
+    let vault_id = match vault_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => {
+            check_vault(id)?;
+            id.to_string()
+        }
+        None => uuid_v4(),
+    };
+    if vault_occupied(conn, &vault_id)? {
+        return Err(AdminError::VaultExists(vault_id));
+    }
+    if let Some(max) = creator.max_vaults {
+        if creator.vaults_created >= max {
+            return Err(AdminError::QuotaExceeded(
+                "creator token vault quota reached".into(),
+            ));
         }
     }
-    Ok(true)
+    let tx = conn.transaction()?;
+    if vault_occupied(&tx, &vault_id)? {
+        return Err(AdminError::VaultExists(vault_id));
+    }
+    let new = insert_token(&tx, &vault_id, label, TokenRole::Owner)?;
+    tx.execute(
+        "INSERT INTO creator_vaults (vault_id, creator_id, created_at) VALUES (?1, ?2, ?3)",
+        params![vault_id, creator_id, now_ms()],
+    )?;
+    tx.commit()?;
+    Ok((vault_id, new))
+}
+
+fn row_to_invite(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemberInviteInfo> {
+    Ok(MemberInviteInfo {
+        id: r.get(0)?,
+        vault_id: r.get(1)?,
+        label: r.get(2)?,
+        created_at: r.get(3)?,
+        expires_at: r.get(4)?,
+        redeemed_at: r.get(5)?,
+        revoked_at: r.get(6)?,
+    })
+}
+
+const INVITE_COLS: &str = "id, vault_id, label, created_at, expires_at, redeemed_at, revoked_at";
+
+/// Mint a one-time member invite for `vault_id`. `ttl_ms` defaults to 7 days.
+pub fn create_member_invite(
+    conn: &Connection,
+    vault_id: &str,
+    label: &str,
+    ttl_ms: Option<i64>,
+    created_by: &str,
+) -> AdminResult<NewMemberInvite> {
+    check_vault(vault_id)?;
+    let ttl = ttl_ms.unwrap_or(DEFAULT_INVITE_TTL_MS);
+    if !(MIN_INVITE_TTL_MS..=MAX_INVITE_TTL_MS).contains(&ttl) {
+        return Err(AdminError::InvalidMeta(format!(
+            "invite lifetime must be between {MIN_INVITE_TTL_MS} and {MAX_INVITE_TTL_MS} ms"
+        )));
+    }
+    if count_open_invites(conn, vault_id)? >= MAX_OPEN_INVITES_PER_VAULT {
+        return Err(AdminError::LimitReached(
+            "too many open member invites for this vault".into(),
+        ));
+    }
+    let raw = random_hex32();
+    let code = Zeroizing::new(format!("{MEMBER_INVITE_PREFIX}{}", raw.as_str()));
+    let info = MemberInviteInfo {
+        id: random_id(),
+        vault_id: vault_id.to_string(),
+        label: clean_label(label)?,
+        created_at: now_ms(),
+        expires_at: now_ms() + ttl,
+        redeemed_at: None,
+        revoked_at: None,
+    };
+    conn.execute(
+        "INSERT INTO member_invites
+             (id, vault_id, label, code_hash, created_at, expires_at, created_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            info.id,
+            info.vault_id,
+            info.label,
+            to_hex(&token_digest(&code)),
+            info.created_at,
+            info.expires_at,
+            created_by
+        ],
+    )?;
+    Ok(NewMemberInvite { info, code })
+}
+
+fn invite_secret(code: &str) -> String {
+    let trimmed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Some(rest) = trimmed.strip_prefix(MEMBER_INVITE_PREFIX) {
+        format!("{MEMBER_INVITE_PREFIX}{rest}")
+    } else if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("{MEMBER_INVITE_PREFIX}{trimmed}")
+    } else {
+        trimmed
+    }
+}
+
+/// Redeem a one-time member invite for a member sync token.
+pub fn redeem_member_invite(
+    conn: &mut Connection,
+    code: &str,
+    label: Option<&str>,
+) -> AdminResult<(String, NewToken)> {
+    let presented = invite_secret(code);
+    if presented.is_empty() {
+        return Err(AdminError::Forbidden("invalid invite".into()));
+    }
+    let digest = token_digest(&presented);
+    let tx = conn.transaction()?;
+    let mut stmt = tx.prepare(
+        "SELECT id, vault_id, label, code_hash, expires_at, redeemed_at, revoked_at
+         FROM member_invites",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    use subtle::ConstantTimeEq;
+    let mut matched: Option<(String, String, String)> = None;
+    let now = now_ms();
+    for (id, vault_id, invite_label, hash, expires, redeemed, revoked) in rows {
+        let Some(stored) = from_hex32(&hash) else {
+            continue;
+        };
+        if bool::from(stored.ct_eq(&digest)) && matched.is_none() {
+            if redeemed.is_some() || revoked.is_some() || expires <= now {
+                return Err(AdminError::Forbidden("invalid invite".into()));
+            }
+            matched = Some((id, vault_id, invite_label));
+        }
+    }
+    let Some((id, vault_id, invite_label)) = matched else {
+        return Err(AdminError::Forbidden("invalid invite".into()));
+    };
+    if count_active_members(&tx, &vault_id)? >= MAX_MEMBER_TOKENS_PER_VAULT {
+        return Err(AdminError::LimitReached(
+            "too many member tokens for this vault".into(),
+        ));
+    }
+    let token_label = match label {
+        Some(l) if !l.trim().is_empty() => l,
+        _ => invite_label.as_str(),
+    };
+    let new = insert_token(&tx, &vault_id, token_label, TokenRole::Member)?;
+    let updated = tx.execute(
+        "UPDATE member_invites SET redeemed_at = ?2
+         WHERE id = ?1 AND redeemed_at IS NULL AND revoked_at IS NULL",
+        params![id, now],
+    )?;
+    if updated != 1 {
+        return Err(AdminError::Forbidden("invalid invite".into()));
+    }
+    tx.commit()?;
+    Ok((vault_id, new))
+}
+
+pub fn get_member_invite(conn: &Connection, id: &str) -> AdminResult<Option<MemberInviteInfo>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {INVITE_COLS} FROM member_invites WHERE id = ?1"),
+            params![id],
+            row_to_invite,
+        )
+        .optional()?)
+}
+
+pub fn list_member_invites(
+    conn: &Connection,
+    vault_id: &str,
+) -> AdminResult<Vec<MemberInviteInfo>> {
+    check_vault(vault_id)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {INVITE_COLS} FROM member_invites WHERE vault_id = ?1
+         ORDER BY revoked_at IS NOT NULL, redeemed_at IS NOT NULL, created_at DESC"
+    ))?;
+    let rows = stmt
+        .query_map(params![vault_id], row_to_invite)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Revoke an unredeemed member invite that belongs to `vault_id`.
+pub fn revoke_member_invite(
+    conn: &Connection,
+    vault_id: &str,
+    invite_id: &str,
+) -> AdminResult<MemberInviteInfo> {
+    check_vault(vault_id)?;
+    let info = get_member_invite(conn, invite_id)?
+        .ok_or_else(|| AdminError::InviteNotFound(invite_id.into()))?;
+    if info.vault_id != vault_id {
+        // Same error as a missing invite: do not leak another vault's ids.
+        return Err(AdminError::InviteNotFound(invite_id.into()));
+    }
+    if info.redeemed_at.is_some() || info.revoked_at.is_some() {
+        return Err(AdminError::InviteAlreadyClosed(info.id));
+    }
+    conn.execute(
+        "UPDATE member_invites SET revoked_at = ?2
+         WHERE id = ?1 AND vault_id = ?3 AND revoked_at IS NULL AND redeemed_at IS NULL",
+        params![invite_id, now_ms(), vault_id],
+    )?;
+    Ok(get_member_invite(conn, invite_id)?.unwrap_or(info))
+}
+
+/// Mint a member token for `vault_id` (owner HTTP path).
+pub fn mint_member_token(conn: &Connection, vault_id: &str, label: &str) -> AdminResult<NewToken> {
+    check_vault(vault_id)?;
+    if count_active_members(conn, vault_id)? >= MAX_MEMBER_TOKENS_PER_VAULT {
+        return Err(AdminError::LimitReached(
+            "too many member tokens for this vault".into(),
+        ));
+    }
+    insert_token(conn, vault_id, label, TokenRole::Member)
+}
+
+/// Revoke a **member** token that belongs to `vault_id`. Owner tokens and
+/// tokens of other vaults are refused without revealing whether they exist.
+pub fn revoke_member_token(
+    conn: &Connection,
+    vault_id: &str,
+    token_id: &str,
+) -> AdminResult<TokenInfo> {
+    check_vault(vault_id)?;
+    let info =
+        get_token(conn, token_id)?.ok_or_else(|| AdminError::TokenNotFound(token_id.into()))?;
+    if info.vault_id != vault_id || info.role != TokenRole::Member {
+        return Err(AdminError::TokenNotFound(token_id.into()));
+    }
+    if !info.is_active() {
+        return Err(AdminError::TokenAlreadyRevoked(info.id));
+    }
+    conn.execute(
+        "UPDATE vault_tokens SET revoked_at = ?2
+         WHERE id = ?1 AND vault_id = ?3 AND role = 'member' AND revoked_at IS NULL",
+        params![token_id, now_ms(), vault_id],
+    )?;
+    Ok(get_token(conn, token_id)?.unwrap_or(info))
 }
 
 /// Format a millisecond Unix timestamp as `YYYY-MM-DD HH:MM UTC`.
@@ -633,8 +1352,8 @@ mod tests {
         assert!(!db_token_allows(&conn, "other", &d).unwrap());
         let t = get_token(&conn, &id).unwrap().unwrap();
         assert_eq!(
-            (t.vault_id.as_str(), t.label.as_str()),
-            (vault.as_str(), "Brother")
+            (t.vault_id.as_str(), t.label.as_str(), t.role),
+            (vault.as_str(), "Brother", TokenRole::Owner)
         );
         assert_eq!(
             get_vault_meta(&conn, &vault).unwrap(),
@@ -800,5 +1519,126 @@ mod tests {
         assert_eq!(fmt_bytes(3 * 1024 * 1024), "3.0 MiB");
         assert_eq!(from_hex32(&to_hex(&[7u8; 32])), Some([7u8; 32]));
         assert_eq!(from_hex32("zz"), None);
+    }
+
+    #[test]
+    fn existing_tokens_migrate_to_owner_and_keep_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-role.sqlite");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE vault_tokens (
+                     id TEXT PRIMARY KEY,
+                     vault_id TEXT NOT NULL,
+                     label TEXT NOT NULL DEFAULT '',
+                     token_hash TEXT NOT NULL UNIQUE,
+                     created_at INTEGER NOT NULL,
+                     last_used_at INTEGER,
+                     revoked_at INTEGER
+                 );
+                 INSERT INTO vault_tokens (id, vault_id, label, token_hash, created_at)
+                 VALUES ('00112233aabbccdd', 'vault-a', 'Laptop',
+                         'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1);",
+            )
+            .unwrap();
+        }
+        let conn = crate::open_db(&path).unwrap();
+        assert!(table_has_column(&conn, "vault_tokens", "role").unwrap());
+        let t = get_token(&conn, "00112233aabbccdd").unwrap().unwrap();
+        assert_eq!(t.role, TokenRole::Owner);
+        assert_eq!(t.label, "Laptop");
+        // Re-opening is idempotent.
+        drop(conn);
+        let conn = crate::open_db(&path).unwrap();
+        assert_eq!(
+            get_token(&conn, "00112233aabbccdd").unwrap().unwrap().role,
+            TokenRole::Owner
+        );
+    }
+
+    #[test]
+    fn creator_tokens_provision_owner_vaults_with_quota() {
+        let mut conn = open_memory_db().unwrap();
+        let creator = create_creator_token(&conn, "Alice phone", None, Some(1)).unwrap();
+        assert_eq!(creator.token.len(), 64);
+        assert_eq!(creator.info.vaults_created, 0);
+        let listed = list_creator_tokens(&conn).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].label, "Alice phone");
+        assert!(!format!("{creator:?}").contains(&*creator.token));
+
+        let d = token_digest(&creator.token);
+        assert!(creator_token_auth(&conn, &d).unwrap().is_some());
+
+        let (vault, owner) =
+            provision_vault(&mut conn, &creator.info.id, None, "Company Vault").unwrap();
+        assert!(valid_id(&vault));
+        assert_eq!(owner.info.role, TokenRole::Owner);
+        assert!(db_token_allows(&conn, &vault, &token_digest(&owner.token)).unwrap());
+        assert_eq!(
+            get_creator_token(&conn, &creator.info.id)
+                .unwrap()
+                .unwrap()
+                .vaults_created,
+            1
+        );
+        assert!(matches!(
+            provision_vault(&mut conn, &creator.info.id, None, ""),
+            Err(AdminError::QuotaExceeded(_))
+        ));
+        assert!(matches!(
+            provision_vault(&mut conn, &creator.info.id, Some(&vault), ""),
+            Err(AdminError::VaultExists(_))
+        ));
+
+        revoke_creator_token(&conn, &creator.info.id).unwrap();
+        assert!(creator_token_auth(&conn, &d).unwrap().is_none());
+        assert!(matches!(
+            revoke_creator_token(&conn, &creator.info.id),
+            Err(AdminError::CreatorTokenAlreadyRevoked(_))
+        ));
+    }
+
+    #[test]
+    fn member_invite_redeems_once_and_stays_vault_scoped() {
+        let mut conn = open_memory_db().unwrap();
+        let owner = create_token(&conn, "vault-a", "Alice").unwrap();
+        assert_eq!(owner.info.role, TokenRole::Owner);
+        let invite = create_member_invite(
+            &conn,
+            "vault-a",
+            "Bob",
+            Some(MIN_INVITE_TTL_MS),
+            &owner.info.id,
+        )
+        .unwrap();
+        assert!(invite.code.starts_with(MEMBER_INVITE_PREFIX));
+        assert!(!format!("{invite:?}").contains(&*invite.code));
+
+        let (vault, member) = redeem_member_invite(&mut conn, &invite.code, None).unwrap();
+        assert_eq!(vault, "vault-a");
+        assert_eq!(member.info.role, TokenRole::Member);
+        assert_eq!(member.info.label, "Bob");
+        assert!(db_token_allows(&conn, "vault-a", &token_digest(&member.token)).unwrap());
+        assert!(!db_token_allows(&conn, "vault-b", &token_digest(&member.token)).unwrap());
+        assert!(matches!(
+            redeem_member_invite(&mut conn, &invite.code, None),
+            Err(AdminError::Forbidden(_))
+        ));
+
+        let minted = mint_member_token(&conn, "vault-a", "Bob tablet").unwrap();
+        assert_eq!(minted.info.role, TokenRole::Member);
+        revoke_member_token(&conn, "vault-a", &minted.info.id).unwrap();
+        assert!(!db_token_allows(&conn, "vault-a", &token_digest(&minted.token)).unwrap());
+        // Owner tokens cannot be revoked through the member-only path.
+        assert!(matches!(
+            revoke_member_token(&conn, "vault-a", &owner.info.id),
+            Err(AdminError::TokenNotFound(_))
+        ));
+        assert!(matches!(
+            revoke_member_token(&conn, "vault-b", &member.info.id),
+            Err(AdminError::TokenNotFound(_))
+        ));
     }
 }

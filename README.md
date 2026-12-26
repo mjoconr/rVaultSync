@@ -24,6 +24,11 @@ interactive terminal UI.
 - **Per-vault Bearer tokens**, generated from the OS CSPRNG, shown once, stored
   only as SHA-256 digests and compared in constant time. Create, rotate and
   revoke them while the server runs — the next request sees the change.
+  Tokens have a role: **owner** (sync plus inviting members of that vault) or
+  **member** (sync only). Existing tokens become owner on upgrade.
+- **Creator tokens** let a trusted device provision a new vault over HTTP
+  (`POST /v1/vaults`) and receive an owner token, without an SSH invite for
+  every shared vault. See [Shared vaults](https://mjoconr.github.io/rVaultSync/shared-vaults.html).
 - **Configurable size ceilings** (defaults: 32 MiB per record, 160 MiB per
   push, 50 000 records per push) so wiki attachments fit alongside contacts.
 - Hardened **systemd** unit, **Caddy** example, and a checksum-verifying
@@ -76,6 +81,12 @@ that vault. Vault, record and device ids are 1–128 chars of `A-Z a-z 0-9 - _`.
 | `GET /v1/vaults/{vault_id}/pull?since={seq}[&limit={n}]` | `PullResponse {envelopes:[{seq, record_id, device_id, updated_at, deleted, ciphertext}], latest_seq, has_more}` — `limit` is optional, clamped to `1..=500`, default `500` |
 | `POST /v1/vaults/{vault_id}/push` | `PushRequest {base_seq, envelopes:[{record_id, device_id, updated_at, deleted, ciphertext}]}` → `PushResponse {accepted, latest_seq}` |
 | `GET /v1/vaults/{vault_id}/events` | Server-Sent Events stream of live-update wake-ups (see [Live updates](#live-updates-sse)) |
+| `POST /v1/vaults` | Creator token: provision a vault; **201** with `vault_id` and an owner token |
+| `POST /v1/vaults/{vault_id}/invites` | Owner token: mint a one-time member invite |
+| `POST /v1/invites/redeem` | Redeem a member invite for a member sync token |
+| `GET /v1/vaults/{vault_id}/tokens` | Owner token: list token metadata (never secrets) |
+| `POST /v1/vaults/{vault_id}/tokens` | Owner token: mint a member token |
+| `POST /v1/vaults/{vault_id}/tokens/{token_id}/revoke` | Owner token: revoke a member token |
 
 - `ciphertext` is base64; the server stores the decoded bytes.
 - **Optimistic concurrency:** if any pushed record changed on the server after
@@ -169,10 +180,14 @@ $S vault tag <vault_id> --app rVaultWiki --note "Work wiki"   # alias: vault set
 $S vault tag <vault_id> --note ""           # "" clears a field
 $S vault delete <vault_id> --yes            # records + tokens + tag/note
 
-$S token create <vault_id> --label "Laptop" [--app rContact] [--note "Family"]
+$S token create <vault_id> --label "Laptop" [--app rContact] [--note "Family"] [--role owner|member]
 $S token list [--vault <vault_id>]          # never shows token values
 $S token rotate <vault_id> [--label …]      # revoke all active + issue one new
 $S token revoke <token_id>
+
+$S creator-token create [--label "Alice iPhone"] [--expires-in-days 90] [--max-vaults 10]
+$S creator-token list                       # never shows token values
+$S creator-token revoke <token_id>
 
 $S invite create [--url https://sync.example.com] [--app rcontact] [--label "Brother"] [--json]
 ```
@@ -382,9 +397,9 @@ The timer runs daily with up to 2 h random delay. Overrides
 
 rVaultSync reads an `rcontact-sync-server` v0.3.x (or `rvaultwiki-sync-server`)
 database as-is: same `envelopes` and `vault_tokens` tables, same token hashes,
-same sequence numbers. On first open it only **adds** an empty `vault_meta`
-table (idempotent); existing vaults simply show no app tag until you set one.
-Clients need no changes and keep their tokens.
+same sequence numbers. On first open it **adds** `vault_meta`, a `role` column
+on `vault_tokens` (existing tokens become **owner**), and tables for creator
+tokens and member invites. Clients need no changes and keep their tokens.
 
 **Option A — swap the binary, keep everything else** (quickest):
 
@@ -430,6 +445,9 @@ their own instance, or serve both apps from one rVaultSync instance.
   re-serve an older genuine record version, but cannot read or forge records.
 - Tokens: 256-bit random, shown once, stored as SHA-256, compared in constant
   time; `last_used_at` is recorded at most once a minute per token.
+- Creator tokens provision vaults; owner tokens administer members of their
+  own vault; member tokens only sync. A token for vault A cannot list or
+  revoke tokens on vault B.
 - Error responses are fixed strings — no paths or SQL errors leak.
 - Not independently audited. `cargo audit` and strict clippy run in CI.
 

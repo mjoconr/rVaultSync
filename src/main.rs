@@ -77,7 +77,8 @@ const ENV_KEYS: &[&str] = &[
         sudo -u rvault-sync rvault-sync-server vault tag <vault_id> --app rVaultWiki --note \"Work wiki\"\n  \
         sudo -u rvault-sync rvault-sync-server token create <vault_id> --app rContact --label \"Laptop\"\n  \
         sudo -u rvault-sync rvault-sync-server token rotate <vault_id>\n  \
-        sudo -u rvault-sync rvault-sync-server token revoke <token_id>"
+        sudo -u rvault-sync rvault-sync-server token revoke <token_id>\n  \
+        sudo -u rvault-sync rvault-sync-server creator-token create --label \"Alice iPhone\""
 )]
 struct Cli {
     /// SQLite database file. Admin commands fall back to RVAULT_SYNC_DB (or a
@@ -128,6 +129,9 @@ enum Cmd {
     /// Manage per-vault Bearer tokens (stored only as SHA-256 hashes).
     #[command(subcommand)]
     Token(TokenCmd),
+    /// Issue, list or revoke creator tokens (trusted devices may provision vaults).
+    #[command(subcommand, name = "creator-token")]
+    CreatorToken(CreatorTokenCmd),
     /// Create one-step invite codes (server URL + new vault + token in one string).
     #[command(subcommand)]
     Invite(InviteCmd),
@@ -201,6 +205,9 @@ pub enum TokenCmd {
         /// Also set the vault's note.
         #[arg(long)]
         note: Option<String>,
+        /// Token role: `owner` (default) or `member`.
+        #[arg(long, default_value = "owner")]
+        role: String,
     },
     /// Revoke all active tokens of a vault and issue a fresh one (printed once).
     Rotate {
@@ -210,6 +217,26 @@ pub enum TokenCmd {
         label: Option<String>,
     },
     /// Revoke one token by its id (see `token list`).
+    Revoke { token_id: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CreatorTokenCmd {
+    /// List creator tokens (never shows token values — only ids and metadata).
+    List,
+    /// Issue a creator token. The token is printed once on stdout.
+    Create {
+        /// Who/what uses it, e.g. "Alice iPhone".
+        #[arg(long, default_value = "")]
+        label: String,
+        /// Optional lifetime in days (omit for no expiry).
+        #[arg(long)]
+        expires_in_days: Option<u32>,
+        /// Optional maximum number of vaults this token may create.
+        #[arg(long)]
+        max_vaults: Option<i64>,
+    },
+    /// Revoke one creator token by its id (see `creator-token list`).
     Revoke { token_id: String },
 }
 
@@ -329,6 +356,10 @@ fn main() -> ExitCode {
         Some(Cmd::Token(c)) => {
             let db = admin_db(cli.db);
             open_existing_db(&db).and_then(|mut conn| cli::token(&mut conn, c))
+        }
+        Some(Cmd::CreatorToken(c)) => {
+            let db = admin_db(cli.db);
+            open_existing_db(&db).and_then(|conn| cli::creator_token(&conn, c))
         }
     };
     match result {

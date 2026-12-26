@@ -16,7 +16,7 @@ If there is no answer, check that the service is running (`systemctl status rvau
 
 ## "401" or unauthorized
 
-The token is missing, wrong, revoked, or belongs to another vault. Create a new token for that vault and enter it in the app.
+The token is missing, wrong, revoked, or belongs to another vault. Create a new token for that vault and enter it in the app. A **403** on vault creation or membership endpoints means the token is valid but is not allowed to do that (for example a member token, or a vault token used to create a vault).
 
 ## Admin command says the database doesn't exist
 
