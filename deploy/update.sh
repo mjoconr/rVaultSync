@@ -83,7 +83,9 @@ require_on_main() {
   else
     SHA="$(grep -o '"sha": *"[0-9a-f]\{40\}"' "$WORK/tag.json" | head -1 | sed 's/.*"\([0-9a-f]\{40\}\)"$/\1/')"
   fi
-  [ -n "$SHA" ] && [ "$SHA" != "null" ] || die "could not resolve release tag $tag to a commit"
+  if [ -z "$SHA" ] || [ "$SHA" = "null" ]; then
+    die "could not resolve release tag $tag to a commit"
+  fi
   curl -fsSL --retry 3 --max-time 60 \
     -H "Accept: application/vnd.github+json" \
     -H "User-Agent: rvault-sync-update" \
