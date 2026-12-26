@@ -9,6 +9,7 @@ It is **zero-knowledge**: the apps encrypt everything on the device, and the ser
 - **Per-vault tokens.** Each vault has its own access tokens. You can create, rotate and revoke them while the server runs.
 - **No web admin page.** Vaults and tokens are managed over SSH with commands or an interactive terminal screen.
 - **Invite codes** let you add someone to a new vault with a single code.
+- **Creator tokens** let a trusted device create a vault and invite members, without an administrator minting a code for every share. See [Shared vaults](shared-vaults.md).
 
 If you only use rContact on one device and don't sync, you don't need rVaultSync.
 

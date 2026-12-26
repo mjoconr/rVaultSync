@@ -27,12 +27,26 @@ Each device or person that syncs a vault needs a token for that vault.
 
 ```bash
 $S token create <vault_id> --label "Laptop" --app rContact
+$S token create <vault_id> --label "Bob" --role member
 $S token list [--vault <vault_id>]          # never shows token values
 $S token rotate <vault_id> [--label …]      # revokes all active tokens and issues one new one
 $S token revoke <token_id>
 ```
 
 - `token create` and `token rotate` print the new token **once**. Copy it then; it can't be shown again. Add `2>/dev/null` to get only the token.
+- New tokens are **owner** tokens unless you pass `--role member`. Owner tokens can invite members from the app; member tokens can only sync. See [Shared vaults](shared-vaults.md).
 - The **Vault ID** is shown in the app under **Settings → Sync**. If the vault does not exist on the server yet, creating a token for that id is how it starts.
 - Changes apply to the next request, without restarting the server.
 - Rotating tokens disconnects every device that used an old token until it is given the new one.
+
+## Creator tokens
+
+A creator token lets a trusted device create vaults without another SSH step:
+
+```bash
+$S creator-token create --label "Alice iPhone" [--expires-in-days 90] [--max-vaults 10]
+$S creator-token list                       # never shows token values
+$S creator-token revoke <token_id>
+```
+
+Give the token only to a trusted device. Details: [Shared vaults and creator tokens](shared-vaults.md).

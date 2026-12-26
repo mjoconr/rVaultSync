@@ -799,6 +799,7 @@ impl App {
                 };
                 Row::new(vec![
                     Cell::from(t.id.clone()),
+                    Cell::from(t.role.as_str().to_string()),
                     Cell::from(t.label.clone()),
                     Cell::from(short_ts(t.created_at)),
                     Cell::from(opt_ts(t.last_used_at)),
@@ -810,13 +811,24 @@ impl App {
             rows,
             [
                 Constraint::Length(16),
+                Constraint::Length(7),
                 Constraint::Min(8),
                 Constraint::Length(16),
                 Constraint::Length(16),
                 Constraint::Length(7),
             ],
         )
-        .header(Row::new(["Token ID", "Label", "Created", "Last used", "Status"]).bold())
+        .header(
+            Row::new([
+                "Token ID",
+                "Role",
+                "Label",
+                "Created",
+                "Last used",
+                "Status",
+            ])
+            .bold(),
+        )
         .block(self.pane_block(title, Pane::Tokens))
         .row_highlight_style(if self.focus == Pane::Tokens {
             Style::new().add_modifier(Modifier::REVERSED)
