@@ -77,6 +77,17 @@ pub fn vault(conn: &mut Connection, cmd: VaultCmd) -> Result<(), String> {
             eprintln!("deleted vault {vault_id}: {envs} record(s), {toks} token(s), tag/note");
             Ok(())
         }
+        VaultCmd::Wipe { vault_id } => {
+            let wiped = store::wipe_vault(conn, &vault_id).map_err(|e| e.to_string())?;
+            eprintln!(
+                "wiped vault {}: {} record(s), {} token(s) revoked, tombstone at {}",
+                wiped.vault_id,
+                wiped.envelopes,
+                wiped.tokens,
+                fmt_ts(wiped.wiped_at)
+            );
+            Ok(())
+        }
     }
 }
 
@@ -157,7 +168,7 @@ pub fn token(conn: &mut Connection, cmd: TokenCmd) -> Result<(), String> {
         TokenCmd::Revoke { token_id } => {
             let t = store::revoke_token(conn, &token_id).map_err(|e| e.to_string())?;
             eprintln!(
-                "revoked token {} for vault {} — rejected from the next request on",
+                "revoked token {} for vault {} — clients receive token_revoked and the next request is rejected",
                 t.id, t.vault_id
             );
             Ok(())

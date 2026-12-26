@@ -94,6 +94,42 @@ All of these need the vault's **owner** token. Lists never include raw tokens or
 
 A member token on these endpoints gets **403**. An owner token for a different vault gets **401**, so the response does not reveal whether the other vault exists.
 
+After a member token is revoked, that client receives **403** `{"error":"token_revoked",…}` on the next request, and a live `/events` stream for that token gets `event: token_revoked` and closes. Other members and the owner keep syncing.
+
+## Check status, role, and remote wipe
+
+```http
+GET /v1/vaults/{vault_id}/status
+Authorization: Bearer <vault_sync_token>
+```
+
+**200** while the vault is active:
+
+```json
+{"vault_id":"…","status":"active","role":"owner","token_id":"…","label":"Alice iPhone"}
+```
+
+Use this at startup and periodically. `role` tells the app whether it is the owner or a member.
+
+The owner can wipe the shared vault for every client:
+
+```http
+DELETE /v1/vaults/{vault_id}
+Authorization: Bearer <owner_token>
+```
+
+**200** `{"vault_id":"…","status":"wiped","wiped_at":…}`. The server deletes stored envelopes, revokes every token and unredeemed invite, and records a tombstone. Live `/events` connections on that vault receive `event: vault_wiped` and close. Later requests with a previously valid token for that vault get **410** `{"error":"vault_wiped","vault_id":"…","wiped_at":…}`. A member calling `DELETE` gets **403**. An owner of another vault gets **401**.
+
+Administrators can do the same wipe over SSH: `rvault-sync-server vault wipe <vault_id>`.
+
+## Client security requirements for shared vaults
+
+Every client app (`rContact`, `rVaultWiki`, `rCamMonitor`, and any other app that stores a shared vault) must:
+
+- On `token_revoked` or `vault_wiped` (HTTP or SSE): immediately lock, unlink, remove stored Keychain/biometric keys, and delete the local shared vault file.
+- For `member` role vaults: disable bulk export (vCard/CSV/JSON/etc.), disable backup/save-copy, disable moving records out to another vault, and store the file in private app storage without exposing file paths.
+- Optional offline check-in lease: if status cannot be confirmed for a bounded period, lock the member vault until the next successful `GET /status`.
+
 ## Existing databases
 
 On first open, rVaultSync adds a `role` column to `vault_tokens` and the new creator-token and member-invite tables. Tokens that were already in the database become **owner** tokens: they were issued by the administrator to the vault's primary user, they keep syncing exactly as before, and that user can now invite members without another SSH step.

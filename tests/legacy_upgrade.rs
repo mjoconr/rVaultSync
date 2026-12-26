@@ -91,8 +91,9 @@ async fn legacy_rcontact_database_upgrades_in_place() {
             "member_invites",
             "vault_meta",
             "vault_tokens",
+            "wiped_vaults",
         ],
-        "migration adds vault_meta, roles, creator tokens and member invites"
+        "migration adds vault_meta, roles, creator tokens, member invites and wipe tombstones"
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -178,7 +179,7 @@ async fn legacy_rcontact_database_upgrades_in_place() {
                 .as_u16()
         }
     };
-    assert_eq!(status(LEGACY_TOKEN.into()).await, 401);
+    assert_eq!(status(LEGACY_TOKEN.into()).await, 403);
     assert_eq!(status(new.token.to_string()).await, 200);
 }
 
