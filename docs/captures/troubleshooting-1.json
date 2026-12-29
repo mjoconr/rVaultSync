@@ -1,0 +1,4 @@
+{
+  "command": "rvault-sync-server --db ./missing.sqlite vault list",
+  "output": "error: database demo-run/missing.sqlite not found \u2014 start the server once (it creates the file) or pass --db / RVAULT_SYNC_DB\n"
+}

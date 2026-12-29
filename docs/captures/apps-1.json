@@ -1,0 +1,4 @@
+{
+  "command": "curl -s http://127.0.0.1:8787/health",
+  "output": "{\"service\":\"rvault-sync-server\",\"status\":\"ok\",\"version\":\"0.5.2\"}\n"
+}

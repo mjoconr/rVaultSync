@@ -1,23 +1,58 @@
-# Automatic updates (Linux)
+# Back up and upgrade
 
-`deploy/update.sh` checks the latest release, downloads the right file, checks its checksum and its signed build record, checks that the new program runs, installs it, restarts the service and checks `/health`. If the check fails, it goes back to the previous version automatically.
+You get a backup of the vault database, then a running server on the new version.
 
-The signature check uses the GitHub CLI `gh`, and the update stops if `gh` is missing or the check fails. Sign `gh` in with `gh auth login`, or set `GH_TOKEN` for unattended runs.
+1. Back up the database.
 
 ```bash
-install -m 0755 deploy/update.sh /usr/local/sbin/rvault-sync-update.sh
-install -m 0644 deploy/systemd/rvault-sync-updater.service \
-                deploy/systemd/rvault-sync-updater.timer /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable --now rvault-sync-updater.timer
-
-/usr/local/sbin/rvault-sync-update.sh --dry-run    # check without installing
-systemctl start rvault-sync-updater.service        # update now
-journalctl -u rvault-sync-updater                  # what happened
+sqlite3 /var/lib/rvault-sync/sync.sqlite ".backup /var/lib/rvault-sync/sync.sqlite.bak"
 ```
 
-The timer runs daily, with up to 2 hours of random delay.
+![Backup file listing for sync.sqlite.bak.](updates-1-linux.png)
 
-After an update, `/health` should report the new version. Tokens and the database are left as they are. If the reverse tunnel is on, the saved identity keeps the same public URL.
+```text
+-rw-r--r-- 1 ubuntu ubuntu 94208 Dec 29 23:43 /var/lib/rvault-sync/sync.sqlite.bak
+```
 
-On macOS, use `rvault-sync update`.
+2. After an upgrade, check health.
+
+```bash
+curl -s http://127.0.0.1:8787/health
+```
+
+![Health check after backup.](updates-done-linux.png)
+
+```text
+{"service":"rvault-sync-server","status":"ok","version":"0.5.2"}
+```
+
+## Done
+
+The health check answers, and vaults stay in the database.
+
+![Health check showing status ok after the backup.](updates-done-linux.png)
+
+## If it goes wrong
+
+- Backup file missing: check the path and free disk space.
+- Health fails after upgrade: put the old program back and restart.
+- Tunnel URL changed: restore the `opentunnel` folder with the database.
+
+<details>
+<summary>More detail</summary>
+
+Back up the whole data folder: `/var/lib/rvault-sync/` on Linux, or `~/Library/Application Support/rvault-sync/` on a Mac.
+
+If you copy `sync.sqlite` by hand, stop the service first. Also copy `-wal` and `-shm` if they exist.
+
+On Linux, `deploy/update.sh` can check the latest release, verify the download, install it, and roll back if `/health` fails. The timer is `rvault-sync-updater.timer`.
+
+On a Mac, use `rvault-sync update`.
+
+Tokens and vaults stay in the database across upgrades.
+
+If you are coming from `rcontact-sync-server`, see [Move from the old sync server](upgrading.md).
+
+The backup picture is from a demo database. File size and time will differ on your server.
+
+</details>

@@ -1,0 +1,2 @@
+$ rvault-sync-server invite create --app rcontact
+error: no server URL: pass --url https://sync.example.com or set RVAULT_SYNC_PUBLIC_URL

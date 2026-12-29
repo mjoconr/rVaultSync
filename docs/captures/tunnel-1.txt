@@ -1,0 +1,2 @@
+$ rvault-sync-server tunnel status
+error: no tunnel identity in demo-run/opentunnel — start the server once with --tunnel

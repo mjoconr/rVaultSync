@@ -1,27 +1,64 @@
-# What is rVaultSync?
+# See what the sync server does
 
-**rVaultSync** (`rvault-sync-server`) is a small, self-hosted **end-to-end encrypted sync server** for the rApps:
+You get a small **sync server** that stores locked vault data for rContact, rVaultWiki and rCamMonitor.
 
-- [rContact](https://github.com/mjoconr/rContact) — contacts and saved logins
-- [rVaultWiki](https://github.com/mjoconr/rVaultWiki) — encrypted wiki pages
-- [rCamMonitor](https://github.com/mjoconr/rCamMonitor) — camera vaults, including shared vaults
+This manual is for the person who runs that server. The pictures use demo vaults and `https://sync.example.com`.
 
-You run it on your own machine or server. Your devices encrypt everything **on the device**, then send only ciphertext. The server stores those encrypted envelopes and hands them back. It **never sees plaintext**, master passwords, or vault keys.
+1. Ask the program what it can do.
 
-Even if the server or its disk were copied, it would reveal only encrypted records, record ids, timestamps, device ids and sizes.
+```bash
+rvault-sync-server --help
+```
 
-- **One small program** with one SQLite database. One instance can serve every app and any number of vaults.
-- **App labels.** Each vault can be tagged with an app name and a note, so you can tell vaults apart. These labels are only for the administrator.
-- **Per-vault tokens.** Each vault has its own access tokens. You can create, rotate and revoke them while the server runs.
-- **No web admin page.** Vaults and tokens are managed over SSH with commands or an interactive terminal screen.
-- **Invite codes** let you add someone to a new vault with a single code.
-- **Creator tokens** let a trusted device create a shared vault and invite members, without an administrator minting a code for every share. See [Shared vaults](shared-vaults.md) and [Connecting the apps](apps.md).
-- **Two ways to reach it from the internet:** a reverse proxy with your own domain and TLS, or the optional [OpenTunnel reverse tunnel](tunnel.md).
+![Help text listing admin, vault, token and invite commands.](introduction-1-linux.png)
 
-If you only use an app on one device and don't sync, you don't need rVaultSync.
+```text
+Commands:
+  serve          Serve the HTTP sync API
+  admin          Interactive terminal UI
+  vault          Inspect, tag or delete vaults
+  token          Manage per-vault tokens
+  invite         Create one-step invite codes
+```
 
-## Who this manual is for
+2. List the demo vaults.
 
-These pages are for someone **self-hosting** the server. You do not need to be a developer. Follow [Installing](install.md), then [Reaching the server](expose.md), then [Connecting the apps](apps.md). The last page is for developers who want the protocol details.
+```bash
+sudo -u rvault-sync rvault-sync-server vault list
+```
 
-This manual describes **rVaultSync 0.5.2**.
+![Vault list with family-contacts, work-wiki and yard-cameras.](introduction-2-linux.png)
+
+```text
+VAULT_ID                               APP          ENVELOPES    DEL       SIZE  LAST UPDATED          TOKENS  NOTE
+family-contacts                        rContact             0      0        0 B  -                          1  Family contacts
+work-wiki                              rVaultWiki           0      0        0 B  -                          1  Work wiki
+yard-cameras                           rCamMonitor          0      0        0 B  -                          1  Yard cameras
+```
+
+## Done
+
+The health check answers, so the sync server is ready for the next page.
+
+![Health check showing status ok.](introduction-done-linux.png)
+
+```text
+{"service":"rvault-sync-server","status":"ok","version":"0.5.2"}
+```
+
+Start with [Install the sync server](install.md). Then [Connecting the apps](apps.md).
+
+<details>
+<summary>More detail</summary>
+
+The apps lock every record on the device with the **master password**. The sync server never sees that password, the vault key, or the unlocked records.
+
+It does see vault ids, record ids, times, sizes, and the app and note labels you type. Those labels stay on the server.
+
+There is no web admin page. You manage vaults over SSH with commands or the admin screen.
+
+If a vault is only on one device and never syncs, you do not need this server.
+
+This manual describes rVaultSync 0.5.2.
+
+</details>

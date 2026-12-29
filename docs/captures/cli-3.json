@@ -1,0 +1,4 @@
+{
+  "command": "rvault-sync-server vault tag family-contacts --app rContact --note \"Family contacts\"",
+  "output": "vault family-contacts: app \"rContact\", note \"Family contacts\"\n"
+}

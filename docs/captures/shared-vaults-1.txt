@@ -1,0 +1,8 @@
+$ rvault-sync-server creator-token create --label "Alex phone" --expires-in-days 90
+New creator token 8c6f2b66dfe3d70f (Alex phone):
+
+rvs_EXAMPLE_TOKEN_DO_NOT_USE
+
+Copy it now: it is stored only as a SHA-256 hash and cannot be shown again.
+Give it only to a trusted device. Use it to create a shared vault in the app.
+rContact and rCamMonitor: Settings → Shared → Create Shared Vault.

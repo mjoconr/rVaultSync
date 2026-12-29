@@ -1,0 +1,2 @@
+$ rvault-sync-server vault tag family-contacts --app rContact --note "Family contacts"
+vault family-contacts: app "rContact", note "Family contacts"

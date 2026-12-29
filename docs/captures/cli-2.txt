@@ -1,0 +1,5 @@
+$ rvault-sync-server token list
+TOKEN ID          VAULT ID                               ROLE     LABEL                CREATED               LAST USED             STATUS
+88c69e3e9201eb91  family-contacts                        owner    Laptop               2026-12-29 23:43 UTC  -                     ACTIVE
+2c0a73efab0a87b2  work-wiki                              owner    Desk                 2026-12-29 23:43 UTC  -                     ACTIVE
+746d7cb55bc54ef1  yard-cameras                           owner    Hall tablet          2026-12-29 23:43 UTC  -                     ACTIVE

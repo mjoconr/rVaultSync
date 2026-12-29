@@ -1,0 +1,4 @@
+{
+  "command": "rvault-sync-server vault list",
+  "output": "VAULT_ID                               APP          ENVELOPES    DEL       SIZE  LAST UPDATED          TOKENS  NOTE\nfamily-contacts                        rContact             0      0        0 B  -                          1  Family contacts\nwork-wiki                              rVaultWiki           0      0        0 B  -                          1  Work wiki\nyard-cameras                           rCamMonitor          0      0        0 B  -                          1  Yard cameras\n"
+}

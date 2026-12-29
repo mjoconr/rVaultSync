@@ -1,0 +1,37 @@
+$ rvault-sync-server admin
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│rVault Sync Server Admin  ·  v0.5.2  ·  DB demo/sync.sqlite  ·  4 vault(s)  ·  4 active token(s)  ·  times UTC                                                │
+│↑↓/jk move  Tab pane  n new token  a new vault+token  i new invite  e edit app/note  r rotate  x revoke  d delete vault  R refresh  q quit                    │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+┌ Vaults (4) ──────────────────────────────────────────────────────────────────────────┐┌ Tokens · 60409300-710c-427c-990b-7a6e39f8c265 · rcontact · Guest ────┐
+│  Vault ID             App          Records Size       Last sync       Tokens Note    ││  Token ID  Role    Label    Created          Last used        Status │
+│▶ 60409300-710c-427c-9 [rcontact]   0       0 B        -               1      Guest   ││  0067dcefa owner   Guest    2026-12-29 23:43 -                ACTIVE │
+│  family-contacts      [rContact]   0       0 B        -               1      Family c││                                                                      │
+│  work-wiki            [rVaultWiki] 0       0 B        -               1      Work wik││                                                                      │
+│  yard-cameras         [rCamMonitor 0       0 B        -               1      Yard cam││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+│                                                                                      ││                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────┘
+ ✓ refreshed

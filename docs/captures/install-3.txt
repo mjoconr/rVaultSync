@@ -1,0 +1,9 @@
+$ rvault-sync-server token create family-contacts --app rContact --label "Laptop"
+New token 88c69e3e9201eb91 for vault family-contacts (Laptop):
+
+rvs_EXAMPLE_TOKEN_DO_NOT_USE
+
+Copy it now: it is stored only as a SHA-256 hash and cannot be shown again.
+Enter it in the app's sync settings for this vault. It works immediately.
+rVaultWiki and rContact's main vault: Settings → Sync.
+Shared vaults in rContact and rCamMonitor: Settings → Shared.

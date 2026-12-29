@@ -1,0 +1,99 @@
+$ rvault-sync-server --help
+App-agnostic zero-knowledge sync server for rContact, rVaultWiki and
+any other app that speaks the rVaultSync protocol.
+
+With no subcommand it serves the HTTP sync API (same as `serve`).
+Administration (vaults, app tags, per-vault tokens) is SSH-only: run `admin`
+(alias `tui`) for the interactive TUI, or the `vault` / `token` subcommands.
+
+Every RVAULT_SYNC_* variable falls back to RCONTACT_SYNC_* and then
+RVAULTWIKI_SYNC_*, so existing deployments upgrade in place.
+
+Usage: rvault-sync-server [OPTIONS] [COMMAND]
+
+Commands:
+  serve          Serve the HTTP sync API (the default when no subcommand is given)
+  admin          Interactive terminal UI for vaults, app tags and tokens (run over SSH) [alias: tui]
+  vault          Inspect, tag or delete vaults stored on this server
+  token          Manage per-vault Bearer tokens (stored only as SHA-256 hashes)
+  creator-token  Issue, list or revoke creator tokens (trusted devices may provision vaults)
+  invite         Create one-step invite codes (server URL + new vault + token in one string)
+  tunnel         Show the persisted reverse-tunnel public URL (never the private key)
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+      --db <DB>
+          SQLite database file. Admin commands fall back to RVAULT_SYNC_DB (or a legacy RCONTACT_SYNC_DB / RVAULTWIKI_SYNC_DB) in /etc/rvault-sync/sync.env, /etc/rcontact/sync.env or /etc/rvaultwiki/sync.env, then the matching /var/lib/…/sync.sqlite
+          
+          [env: RVAULT_SYNC_DB=]
+
+      --bind <BIND>
+          Address to listen on. Keep 127.0.0.1 and put a TLS reverse proxy in front
+          
+          [env: RVAULT_SYNC_BIND=]
+          [default: 127.0.0.1:8787]
+
+      --token <TOKEN>
+          Token accepted for ALL vaults (min 16 chars). Prefer the env var or --token-file over the flag. Per-vault DB tokens are recommended
+          
+          [env: RVAULT_SYNC_TOKEN]
+
+      --token-file <TOKEN_FILE>
+          File whose first line is a token accepted for ALL vaults (min 16 chars)
+          
+          [env: RVAULT_SYNC_TOKEN_FILE=]
+
+      --vault-tokens <VAULT_TOKENS>
+          Per-vault tokens: "vault_id=token,vault_id2=token2"
+          
+          [env: RVAULT_SYNC_TOKENS]
+
+      --max-ciphertext-mib <MAX_CIPHERTEXT_MIB>
+          Max size of one encrypted record, in MiB (base64-decoded)
+          
+          [env: RVAULT_SYNC_MAX_CIPHERTEXT_MIB=]
+          [default: 32]
+
+      --max-body-mib <MAX_BODY_MIB>
+          Max size of one push request body, in MiB
+          
+          [env: RVAULT_SYNC_MAX_BODY_MIB=]
+          [default: 160]
+
+      --tunnel [<TUNNEL>]
+          Publish this server through an OpenTunnel reverse tunnel (off by default)
+          
+          [env: RVAULT_SYNC_TUNNEL=]
+          [default: false]
+
+      --tunnel-api <TUNNEL_API>
+          OpenTunnel relay API URL (self-hosted relays). Also honours OPENTUNNEL_API
+          
+          [env: RVAULT_SYNC_TUNNEL_API=]
+
+      --tunnel-route <TUNNEL_ROUTE>
+          Fixed tunnel route name. Default: a persisted random 16-character name
+          
+          [env: RVAULT_SYNC_TUNNEL_ROUTE=]
+
+      --tunnel-dir <TUNNEL_DIR>
+          Directory for the tunnel identity and key (default: next to --db)
+          
+          [env: RVAULT_SYNC_TUNNEL_DIR=]
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+
+Examples:
+  rvault-sync-server --db /var/lib/rvault-sync/sync.sqlite        # serve
+  sudo -u rvault-sync rvault-sync-server admin                    # interactive TUI
+  sudo -u rvault-sync rvault-sync-server vault list
+  sudo -u rvault-sync rvault-sync-server vault tag <vault_id> --app rVaultWiki --note "Work wiki"
+  sudo -u rvault-sync rvault-sync-server token create <vault_id> --app rContact --label "Laptop"
+  sudo -u rvault-sync rvault-sync-server token rotate <vault_id>
+  sudo -u rvault-sync rvault-sync-server token revoke <token_id>
+  sudo -u rvault-sync rvault-sync-server vault wipe <vault_id>
+  sudo -u rvault-sync rvault-sync-server creator-token create --label "Alice iPhone"

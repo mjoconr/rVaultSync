@@ -1,0 +1,4 @@
+{
+  "command": "cat sync.env",
+  "output": "RVAULT_SYNC_PUBLIC_URL=https://sync.example.com\nRVAULT_SYNC_BIND=127.0.0.1:8787\n"
+}

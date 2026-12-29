@@ -1,55 +1,58 @@
-# Troubleshooting
+# Fix a sync problem
 
-## The health check fails
+You get the usual checks when an app cannot sync.
+
+1. Ask the health page.
 
 ```bash
 curl -s http://127.0.0.1:8787/health
 ```
 
-If there is no answer, check that the service is running (`systemctl status rvault-sync-server`, or `rvault-sync status` on a Mac) and look at the logs (`journalctl -u rvault-sync-server`, or `rvault-sync logs`).
+![Health check used when sync fails.](troubleshooting-done-linux.png)
 
-A healthy reply includes `"status":"ok"` and the version, for example `"0.5.2"`.
+```text
+{"service":"rvault-sync-server","status":"ok","version":"0.5.2"}
+```
 
-## The app says it is offline or can't sync
+2. If an admin command cannot find the database, the error looks like this.
 
-- Check the server address in the app. It must start with `https://` unless the server is on localhost, your local network or Tailscale.
-- Check that you entered the token in the right place: [Connecting the apps](apps.md). Main vaults use **Settings → Sync**. Shared vaults in rContact and rCamMonitor use **Settings → Shared**.
-- Check that the HTTPS proxy is running and forwards to `127.0.0.1:8787`.
-- If you use the reverse tunnel, check `/health` for `tunnel_url` and `tunnel_connected`, or run `tunnel status`. The server keeps serving locally if the relay is down and retries the tunnel.
-- Check that the token is still valid: `token list`. A rotated or revoked token stops working.
-- Confirm the **Vault ID** in the app matches the vault the token was created for.
+```bash
+rvault-sync-server --db ./missing.sqlite vault list
+```
 
-## "401" or unauthorized
+![Error that the database file was not found.](troubleshooting-1-linux.png)
 
-The token is missing, wrong, or belongs to another vault. Create a new token for that vault and enter it in the app.
+```text
+error: database demo-run/missing.sqlite not found — start the server once (it creates the file) or pass --db / RVAULT_SYNC_DB
+```
 
-A **403** `token_revoked` means that token was revoked. A **403** on vault creation or membership endpoints means the token is valid but is not allowed to do that (for example a member token, or a vault token used to create a vault).
+## Done
 
-A **410** `vault_wiped` means the owner or an administrator wiped that shared vault. The app should delete its local copy.
+A healthy server answers ok.
 
-## Admin command says the database doesn't exist
+![Health check showing status ok.](troubleshooting-done-linux.png)
 
-Admin commands don't create a database. Check `--db` or `RVAULT_SYNC_DB`, and run the command as the service user (`sudo -u rvault-sync …` on Linux, or `rvault-sync …` on a Mac).
+## If it goes wrong
 
-## Lost a token
+- No health answer: check the service and the logs.
+- App offline: the address must be `https://`, unless it is local.
+- 401: make a new token for that vault and paste it in the app.
 
-Tokens are shown only once. Create a new one with `token create`, or use `token rotate` to replace all tokens of a vault. Then update every device that used the old token.
+<details>
+<summary>More detail</summary>
 
-## An upload is rejected as too large
+**403** `token_revoked` means that token was cancelled. Make a new one.
 
-Raise `RVAULT_SYNC_MAX_CIPHERTEXT_MIB` or `RVAULT_SYNC_MAX_BODY_MIB`, and keep the proxy's body limit in step (the Caddy example uses 170 MB). Restart the server after changing the limits.
+**410** `vault_wiped` means the shared vault was wiped. The app should delete its local copy.
 
-## The reverse tunnel has no URL
+Lost token: tokens are shown once. Use `token create` or `token rotate`, then update every device.
 
-- Confirm `RVAULT_SYNC_TUNNEL=1` (or `--tunnel`) and restart the service.
-- Look at the logs for `tunnel public URL` or `tunnel unavailable`.
-- Run `tunnel status`. If it says there is no identity, the server has not finished a first start with the tunnel on.
-- If you use a self-hosted relay, check `RVAULT_SYNC_TUNNEL_API`.
+Upload too large: raise the size limits and the HTTPS body limit, then restart.
 
-## Invite create asks for a URL
+Tunnel has no URL: set `RVAULT_SYNC_TUNNEL=1`, restart, then run `tunnel status`.
 
-`invite create` needs `--url https://…` or `RVAULT_SYNC_PUBLIC_URL`. Use the same public address the apps use, including the tunnel URL if that is how devices reach the server. The URL must be `https://`, except `http://localhost` or `http://127.0.0.1` for testing.
+Invite create asks for a URL: set `RVAULT_SYNC_PUBLIC_URL` to `https://sync.example.com` or your real public address.
 
-## Questions
+Questions: [github.com/mjoconr/rVaultSync/issues](https://github.com/mjoconr/rVaultSync/issues)
 
-[github.com/mjoconr/rVaultSync/issues](https://github.com/mjoconr/rVaultSync/issues)
+</details>

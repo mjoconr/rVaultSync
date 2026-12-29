@@ -1,0 +1,2 @@
+$ rvault-sync-server --version
+rvault-sync-server 0.5.2

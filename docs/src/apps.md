@@ -1,68 +1,67 @@
 # Connecting the apps
 
-The server never sees your master password. Each device still needs:
+You get the right place in each app to paste the sync server address, token, or invite code.
 
-1. The **server address** (for example `https://sync.example.com`, or the tunnel URL).
-2. A **vault token** (or an invite code that already contains the address, vault id and token).
-3. The vault's **master password**, which stays on the device.
+The sync server never sees the **master password**. Each device still needs the server address and a token or invite code.
 
-The **Vault ID** shown in the app is the id the server uses for that vault. If the vault does not exist on the server yet, creating a token for that id is how it starts. See [Managing vaults and tokens](cli.md).
+1. Check that the sync server is up.
 
-Tokens are shown **once**. Copy them then. Treat them like passwords.
+```bash
+curl -s http://127.0.0.1:8787/health
+```
 
-## Where to enter each secret
+![Health check before connecting an app.](apps-1-linux.png)
 
-These paths match the hints the server prints when it issues a token or invite.
+```text
+{"service":"rvault-sync-server","status":"ok","version":"0.5.2"}
+```
+
+2. Open the manual for the app you are connecting.
+
+- rContact: [https://mjoconr.github.io/rContact/](https://mjoconr.github.io/rContact/)
+- rVaultWiki: [https://mjoconr.github.io/rVaultWiki/](https://mjoconr.github.io/rVaultWiki/)
+- rCamMonitor: use the rCamMonitor manual
+
+3. In the app, paste the values from this server.
 
 | What you have | rVaultWiki | rContact | rCamMonitor |
 |---|---|---|---|
-| Main vault token and server URL | **Settings → Sync** | **Settings → Sync** | **Settings → Sync** |
-| Shared vault token | — | **Settings → Shared** | **Settings → Shared** |
-| Creator token | — | **Settings → Shared → Create Shared Vault** | **Settings → Shared → Create Shared Vault** |
-| Administrator invite code (`rvault-invite:v1:…`) | **Settings → Sync** | **Settings → Sync** | **Settings → Shared** |
+| Main vault token and server URL | Settings → Sync | Settings → Sync | Settings → Sync |
+| Shared vault token | Settings → Sync | Settings → Shared | Settings → Shared |
+| Creator token | — | Settings → Shared | Settings → Shared |
+| Invite code | Settings → Sync | Settings → Sync | Settings → Shared |
 
-rVaultWiki and rContact also have **Settings → Sync → Use an Invite Code**. rCamMonitor's shared-vault join screen is **Settings → Shared → Join with Invite**.
+## Done
 
-A **member invite** minted by a vault owner (`rvault-join:v1:…`) is a different code. In rContact and rCamMonitor, join with **Settings → Shared → Join with Invite**. See [Shared vaults](shared-vaults.md).
+The vault list shows the demo vaults this server can sync.
 
-## Main vault (your own devices)
+![Vault list with yard-cameras highlighted.](apps-done-linux.png)
 
-1. Unlock the vault.
-2. Open **Settings → Sync**.
-3. Enter the server address and the vault token, then save.
-4. Sync. Other devices of yours use the same vault id and a token for that vault (one token per device is easier to revoke).
+```text
+yard-cameras                           rCamMonitor          0      0        0 B  -                          1  Yard cameras
+```
 
-The person joining with an administrator invite installs the app, chooses **their own master password**, adds their data, and pastes the invite. The invite never contains a password or encryption key.
+## If it goes wrong
 
-## rContact shared vaults
+- Wrong screen: main vaults use **Settings → Sync**.
+- Shared vaults in rContact and rCamMonitor use **Settings → Shared**.
+- Sync fails: see [Fix a sync problem](troubleshooting.md).
 
-Shared vaults in rContact live under **Settings → Shared**, separate from the main vault in **Settings → Sync**.
+<details>
+<summary>More detail</summary>
 
-**Create a shared vault**
+Tokens are shown once. Treat them like passwords.
 
-1. On the server, issue a creator token: `creator-token create`. See [Shared vaults](shared-vaults.md).
-2. In rContact, open **Settings → Shared**, save the creator token, then use **Create Shared Vault**.
-3. The app creates the vault, registers it on the server, and keeps the owner token.
+An invite code already holds the server address, vault id and token. It never holds the master password. The person joining sets their own master password.
 
-**Invite a member**
+A member invite from a vault **owner** is a different code (`rvault-join:v1:…`). In rContact and rCamMonitor, join with **Settings → Shared → Join with Invite**.
 
-The owner opens the shared vault card, then **Invite** (or **Members**). **Mint member invite** makes a one-time `rvault-join:v1:…` code. Send it privately, together with the shared vault's master password through a separate channel if the other person does not already have it.
+The **recovery sheet** in each app is where you write the master password. This server cannot print that sheet and cannot reset the password.
 
-**Join a shared vault**
+App manuals:
 
-Use **Settings → Shared → Join with Invite**, or **Join a shared vault with an invite…** on the unlock screen. Enter the server address, the member invite and the shared vault's master password.
+- rContact sync: [https://mjoconr.github.io/rContact/](https://mjoconr.github.io/rContact/)
+- rVaultWiki sync: [https://mjoconr.github.io/rVaultWiki/](https://mjoconr.github.io/rVaultWiki/)
+- rCamMonitor: follow that app's own manual
 
-Owners can list members, revoke one member, or wipe the shared vault for every client. A revoked member's device deletes its local copy of that shared vault.
-
-## rCamMonitor
-
-- The personal vault syncs from **Settings → Sync**.
-- Shared vaults are **Settings → Shared**: **Create Shared Vault**, **Join with Invite**, members and invites.
-- Save the creator token on the **Creator token** card with **Save Creator Token** (or **Remove Creator Token**), or enter **rVaultSync server URL (optional)** and **Creator token (optional)** in **Create Shared Vault**.
-- An administrator invite for a shared vault is pasted in **Settings → Shared**.
-
-## After connecting
-
-While a vault is open, the app can keep a live-update connection so changes from another device show up within a second or two. The message contains only a sequence number, never data. This needs rVaultSync 0.2.0 or newer.
-
-If sync fails, see [Troubleshooting](troubleshooting.md).
+</details>

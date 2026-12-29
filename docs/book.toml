@@ -1,6 +1,6 @@
 [book]
 title = "rVaultSync Manual"
-description = "Usage and manual for rVaultSync, a tiny self-hosted zero-knowledge sync server"
+description = "Plain manual for the rVaultSync sync server"
 language = "en"
 src = "src"
 

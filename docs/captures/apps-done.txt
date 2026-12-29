@@ -1,0 +1,5 @@
+$ rvault-sync-server vault list
+VAULT_ID                               APP          ENVELOPES    DEL       SIZE  LAST UPDATED          TOKENS  NOTE
+family-contacts                        rContact             0      0        0 B  -                          1  Family contacts
+work-wiki                              rVaultWiki           0      0        0 B  -                          1  Work wiki
+yard-cameras                           rCamMonitor          0      0        0 B  -                          1  Yard cameras

@@ -1,0 +1,4 @@
+{
+  "command": "rvault-sync-server tunnel status",
+  "output": "error: no tunnel identity in demo-run/opentunnel \u2014 start the server once with --tunnel\n"
+}
