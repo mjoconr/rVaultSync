@@ -40,7 +40,7 @@ After `token revoke`, the next request with that token returns **403** `token_re
 
 - `token create` and `token rotate` print the new token **once**. Copy it then; it can't be shown again. Add `2>/dev/null` to get only the token.
 - New tokens are **owner** tokens unless you pass `--role member`. Owner tokens can invite members from the app; member tokens can only sync. See [Shared vaults](shared-vaults.md).
-- After copying a token, enter it in the app's sync settings for that vault. See [Connecting apps](running.md#connecting-apps).
+- After copying a token, enter it in the app. Main vaults: rVaultWiki, rContact and rCamMonitor **Settings → Sync**. Shared vaults in rContact and rCamMonitor: **Settings → Shared**. See [Connecting the apps](apps.md).
 - The **Vault ID** is shown in the app's sync settings. If the vault does not exist on the server yet, creating a token for that id is how it starts.
 - Changes apply to the next request, without restarting the server.
 - Rotating tokens disconnects every device that used an old token until it is given the new one.

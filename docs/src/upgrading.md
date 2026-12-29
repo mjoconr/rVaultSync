@@ -21,4 +21,4 @@ The old `/etc/rcontact/sync.env` settings are still used. The default size limit
 
 ## Option B: move to the new layout
 
-Stop and disable `rcontact-sync-server` and its update timer, copy `/var/lib/rcontact/sync.sqlite` to `/var/lib/rvault-sync/sync.sqlite` (owner `rvault-sync`, mode `600`), then follow [Installing](install.md#linux-server-proxmox-lxc--caddy). Keep the old database until every device syncs.
+Stop and disable `rcontact-sync-server` and its update timer, copy `/var/lib/rcontact/sync.sqlite` to `/var/lib/rvault-sync/sync.sqlite` (owner `rvault-sync`, mode `600`), then follow [Installing](install.md#linux-server-systemd). Keep the old database until every device syncs.

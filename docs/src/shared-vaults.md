@@ -27,7 +27,7 @@ sudo -u rvault-sync rvault-sync-server creator-token list
 sudo -u rvault-sync rvault-sync-server creator-token revoke <token_id>
 ```
 
-The token is printed once. `creator-token list` shows id, label, timestamps, quota and status — never the secret. Give the token only to a trusted device. Use it to create a shared vault in the app (rContact and rCamMonitor: **Settings → Shared → Create Shared Vault**).
+The token is printed once. `creator-token list` shows id, label, timestamps, quota and status — never the secret. Give the token only to a trusted device. Use it to create a shared vault in the app (rContact and rCamMonitor: **Settings → Shared → Create Shared Vault**). Step-by-step app paths: [Connecting the apps](apps.md).
 
 ## Create a vault from the app
 

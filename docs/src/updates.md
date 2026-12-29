@@ -18,4 +18,6 @@ journalctl -u rvault-sync-updater                  # what happened
 
 The timer runs daily, with up to 2 hours of random delay.
 
+After an update, `/health` should report the new version. Tokens and the database are left as they are. If the reverse tunnel is on, the saved identity keeps the same public URL.
+
 On macOS, use `rvault-sync update`.

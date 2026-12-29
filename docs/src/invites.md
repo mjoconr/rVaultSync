@@ -6,7 +6,7 @@ Joining someone to a vault normally means sending a vault id one way and a token
 rvault-invite:v1:eyJ2IjoxLCJ1cmwiOiJodHRwczovL3N5bmMuZXhhbXBsZS5jb20iLC…
 ```
 
-The person joining installs the app, chooses **their own master password**, adds their data, and pastes the code into the app to join the vault. In rVaultWiki and rContact that is **Settings → Sync**. In rCamMonitor shared vaults it is **Settings → Shared → Join with Invite**.
+The person joining installs the app, chooses **their own master password**, adds their data, and pastes the code into the app to join the vault. In rVaultWiki and rContact that is **Settings → Sync**. In rCamMonitor that is **Settings → Shared** (**Join with Invite**). See [Connecting the apps](apps.md).
 
 ## Creating an invite
 
@@ -14,6 +14,7 @@ Set the public address once, in `/etc/rvault-sync/sync.env`:
 
 ```text
 RVAULT_SYNC_PUBLIC_URL=https://sync.example.com
+# If devices reach the server through the reverse tunnel, use that https:// URL instead.
 ```
 
 Then:

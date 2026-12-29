@@ -6,7 +6,7 @@ Sync endpoints need `Authorization: Bearer <token>` valid for that vault. Ids ar
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /health` | Status, service name and version. When a reverse tunnel identity exists, also `tunnel_url` and `tunnel_connected` |
+| `GET /health` | Status, service name and version. Once a reverse tunnel identity exists, also `tunnel_url` and `tunnel_connected` |
 | `GET /v1/vaults/{vault_id}/pull?since={seq}[&limit={n}]` | Encrypted records newer than `seq`. `limit` is 1–500, default 500 |
 | `POST /v1/vaults/{vault_id}/push` | Upload encrypted records |
 | `GET /v1/vaults/{vault_id}/events` | Live-update notifications (Server-Sent Events) |

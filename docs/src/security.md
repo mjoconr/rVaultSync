@@ -10,7 +10,7 @@
 - Tokens that existed before roles were added are treated as owner tokens, so current apps keep syncing.
 - Error messages are fixed texts and don't leak paths or database errors.
 - The systemd service runs as its own user with restricted permissions, and the database file is readable only by that user.
-- Use HTTPS in front of the server, except on localhost, a local network or Tailscale.
-- An optional reverse tunnel can publish the server without a public IP. The tunnel hostname appears in certificate-transparency logs. A route name is not authentication. Once the tunnel is on, loopback is not treated as trusted: every vault request still needs its token. See [Reverse tunnel](tunnel.md).
+- Use HTTPS in front of the server, except on localhost, a local network or Tailscale. See [Reaching the server](expose.md).
+- An optional reverse tunnel can publish the server without a public IP. The tunnel hostname appears in certificate-transparency logs. A route name is not authentication. Tokens are still required. Once the tunnel is on, loopback is not treated as trusted: every vault request still needs its token. See [Reverse tunnel](tunnel.md).
 
 rVaultSync has not had an independent security audit.

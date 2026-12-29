@@ -1,22 +1,25 @@
 # rVaultSync
 
-**One tiny, self-hosted, zero-knowledge sync server for every vault app** —
+**One tiny, self-hosted, end-to-end encrypted sync server for the rApps** —
 [rContact](https://github.com/mjoconr/rContact),
-[rVaultWiki](https://github.com/mjoconr/rVaultWiki) and anything else that
+[rVaultWiki](https://github.com/mjoconr/rVaultWiki),
+[rCamMonitor](https://github.com/mjoconr/rCamMonitor) and anything else that
 speaks the same protocol.
 
-**Manual:** [mjoconr.github.io/rVaultSync](https://mjoconr.github.io/rVaultSync/) — usage and manual for installing, configuring, running and managing the server.
+**Manual:** [mjoconr.github.io/rVaultSync](https://mjoconr.github.io/rVaultSync/) — installing, exposing, connecting the apps, and managing the server. This README describes **v0.5.2**.
 
 `rvault-sync-server` is a single small binary (Axum + SQLite). Apps encrypt
 everything on the device; the server only stores and hands back opaque
-encrypted envelopes, so even a fully compromised server (or its disk) reveals
-nothing but ciphertext, record ids, timestamps, device ids and sizes. There is
-no web admin surface: vaults and tokens are managed over SSH with a CLI or an
+encrypted envelopes. **The server never sees plaintext**, master passwords or
+vault keys. Even a fully compromised server (or its disk) reveals nothing but
+ciphertext, record ids, timestamps, device ids and sizes. There is no web
+admin surface: vaults and tokens are managed over SSH with a CLI or an
 interactive terminal UI.
 
 - **App-agnostic.** One binary, one database, any number of vaults from any
-  number of apps. Tag each vault with an `app` (e.g. `rContact`, `rVaultWiki`)
-  and a `note` so you can tell them apart — purely non-secret operator labels.
+  number of apps. Tag each vault with an `app` (e.g. `rContact`, `rVaultWiki`,
+  `rCamMonitor`) and a `note` so you can tell them apart — purely non-secret
+  operator labels.
 - **Drop-in compatible** with `rcontact-sync-server` v0.3.x and
   `rvaultwiki-sync-server`: same wire protocol, same SQLite schema, same
   tokens, and it honours the old `RCONTACT_SYNC_*` / `RVAULTWIKI_SYNC_*`
@@ -28,7 +31,8 @@ interactive terminal UI.
   **member** (sync only). Existing tokens become owner on upgrade.
 - **Creator tokens** let a trusted device provision a new vault over HTTP
   (`POST /v1/vaults`) and receive an owner token, without an SSH invite for
-  every shared vault. See [Shared vaults](https://mjoconr.github.io/rVaultSync/shared-vaults.html).
+  every shared vault. See [Connecting the apps](#connecting-the-apps) and
+  [Shared vaults](https://mjoconr.github.io/rVaultSync/shared-vaults.html).
 - **Configurable size ceilings** (defaults: 32 MiB per record, 160 MiB per
   push, 50 000 records per push) so wiki attachments fit alongside contacts.
 - Hardened **systemd** unit, **Caddy** example, and a checksum-verifying
@@ -39,6 +43,8 @@ interactive terminal UI.
 ## Contents
 
 - [Quickstart](#quickstart)
+- [Installing and running](#installing-and-running)
+- [Connecting the apps](#connecting-the-apps)
 - [Protocol](#protocol)
 - [Configuration](#configuration)
 - [CLI reference](#cli-reference)
@@ -48,7 +54,9 @@ interactive terminal UI.
 - [Proxmox LXC + Caddy setup](#proxmox-lxc--caddy-setup)
 - [macOS](#macos)
 - [Automatic updates](#automatic-updates)
+- [Backups](#backups)
 - [Upgrading in place from rcontact-sync-server](#upgrading-in-place-from-rcontact-sync-server)
+- [Troubleshooting](#troubleshooting)
 - [Security notes](#security-notes)
 - [Development](#development)
 - [License](#license)
@@ -64,14 +72,60 @@ cargo build --release
     token create example-vault --app rContact --label "Laptop"
 
 curl -s http://127.0.0.1:8787/health
-# {"status":"ok","service":"rvault-sync-server","version":"0.3.2"}
+# {"status":"ok","service":"rvault-sync-server","version":"0.5.2"}
 curl -s -H "Authorization: Bearer <token>" \
     "http://127.0.0.1:8787/v1/vaults/example-vault/pull?since=0"
 # {"envelopes":[],"latest_seq":0,"has_more":false}
 ```
 
-In production put it behind HTTPS (see [Proxmox LXC + Caddy setup](#proxmox-lxc--caddy-setup)).
-Apps refuse plain `http://` except for localhost, LAN and Tailscale addresses.
+In production reach it over HTTPS: either a reverse proxy with your own domain
+(see [Proxmox LXC + Caddy setup](#proxmox-lxc--caddy-setup)) or the optional
+[reverse tunnel](#reverse-tunnel-no-public-ip). Apps refuse plain `http://`
+except for localhost, LAN and Tailscale addresses.
+
+## Installing and running
+
+Prebuilt downloads are on the [Releases page](https://github.com/mjoconr/rVaultSync/releases):
+Linux `x86_64` / `aarch64`, and signed macOS Apple Silicon / Intel tarballs.
+Each release also publishes `SHA256SUMS`. Check a download before installing:
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+On a Linux server, follow [Proxmox LXC + Caddy setup](#proxmox-lxc--caddy-setup)
+(the Caddy step is optional if you use the reverse tunnel or only sync on a
+LAN). The systemd unit is [`deploy/systemd/rvault-sync-server.service`](deploy/systemd/rvault-sync-server.service).
+It stores the database in `/var/lib/rvault-sync/` (`0700` / `0600`) and reads
+optional settings from `/etc/rvault-sync/sync.env`.
+
+On a Mac, [`deploy/macos/install.sh`](deploy/macos/install.sh) installs a
+per-user launchd agent. See [macOS](#macos).
+
+With no subcommand the binary serves. `systemctl status rvault-sync-server`
+and `curl -s http://127.0.0.1:8787/health` confirm it is up. Until you issue a
+token, every vault request is rejected.
+
+To upgrade, replace the binary (or use [Automatic updates](#automatic-updates)),
+restart, and check `/health`. Vaults and tokens stay in the database.
+
+## Connecting the apps
+
+Each device needs the server address, a vault token (or an invite code), and
+the vault's own master password. Tokens are shown once.
+
+| What you have | rVaultWiki | rContact | rCamMonitor |
+|---|---|---|---|
+| Main vault token and server URL | Settings → Sync | Settings → Sync | Settings → Sync |
+| Shared vault token | — | Settings → Shared | Settings → Shared |
+| Creator token | — | Settings → Shared → Create Shared Vault | Settings → Shared → Create Shared Vault |
+| Administrator invite (`rvault-invite:v1:…`) | Settings → Sync | Settings → Sync | Settings → Shared |
+
+rContact shared vaults: save the creator token in **Settings → Shared**, then
+**Create Shared Vault**. The owner invites members from the shared-vault card.
+Someone joining a member invite (`rvault-join:v1:…`) uses
+**Settings → Shared → Join with Invite**. Details:
+[Connecting the apps](https://mjoconr.github.io/rVaultSync/apps.html).
 
 ## Protocol
 
@@ -80,7 +134,7 @@ that vault. Vault, record and device ids are 1–128 chars of `A-Z a-z 0-9 - _`.
 
 | Endpoint | Body / response |
 |---|---|
-| `GET /health` | `{"status":"ok","service":"rvault-sync-server","version":"…"}`. With a reverse tunnel identity, also `tunnel_url` and `tunnel_connected` |
+| `GET /health` | `{"status":"ok","service":"rvault-sync-server","version":"…"}`. Once a reverse tunnel identity exists, also `tunnel_url` and `tunnel_connected` |
 | `GET /v1/vaults/{vault_id}/pull?since={seq}[&limit={n}]` | `PullResponse {envelopes:[{seq, record_id, device_id, updated_at, deleted, ciphertext}], latest_seq, has_more}` — `limit` is optional, clamped to `1..=500`, default `500` |
 | `POST /v1/vaults/{vault_id}/push` | `PushRequest {base_seq, envelopes:[{record_id, device_id, updated_at, deleted, ciphertext}]}` → `PushResponse {accepted, latest_seq}` |
 | `GET /v1/vaults/{vault_id}/events` | Server-Sent Events stream of live-update wake-ups (see [Live updates](#live-updates-sse)) |
@@ -152,9 +206,11 @@ tests that pin the exact bytes existing clients send and expect.
 
 ## Configuration
 
-Every flag has an environment variable. Each `RVAULT_SYNC_*` variable falls
-back to `RCONTACT_SYNC_*` and then `RVAULTWIKI_SYNC_*` when it is unset (or
-empty), so existing environment files keep working.
+Every flag has an environment variable. For the database, bind address, size
+limits, public URL and the older token settings, each `RVAULT_SYNC_*` variable
+falls back to `RCONTACT_SYNC_*` and then `RVAULTWIKI_SYNC_*` when it is unset
+(or empty), so existing environment files keep working. The
+`RVAULT_SYNC_TUNNEL*` variables are new in 0.5.2 and have no older names.
 
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
@@ -168,7 +224,7 @@ empty), so existing environment files keep working.
 | `invite create --url` | `RVAULT_SYNC_PUBLIC_URL` | – | Public `https://` address of this server, put into invite codes (see [Inviting a remote user](#inviting-a-remote-user-one-step-invite-codes)). Only the admin commands read it; the server itself ignores it |
 | `--tunnel` | `RVAULT_SYNC_TUNNEL` | off | Publish this server through an OpenTunnel reverse tunnel (Linux and macOS) |
 | `--tunnel-api` | `RVAULT_SYNC_TUNNEL_API` | `https://opentunnel.xyz` | Relay API URL for a self-hosted OpenTunnel relay (`OPENTUNNEL_API` is also read) |
-| `--tunnel-route` | `RVAULT_SYNC_TUNNEL_ROUTE` | random, saved | Route label in the public URL |
+| `--tunnel-route` | `RVAULT_SYNC_TUNNEL_ROUTE` | random, saved | Route label in the public URL. `@` uses the tunnel hostname itself |
 | `--tunnel-dir` | `RVAULT_SYNC_TUNNEL_DIR` | next to `--db` | Directory for the tunnel identity and private key |
 
 Per-vault **database tokens** (below) are the recommended way to grant access;
@@ -252,7 +308,8 @@ The person joining installs the app, sets **their own master password**,
 imports their data and pastes the code into the app to join the vault
 (rVaultWiki and rContact: Settings → Sync; rCamMonitor: Settings → Shared →
 Join with Invite). The app adopts the invite's vault id, saves the URL and
-token, and uploads their encrypted records.
+token, and uploads their encrypted records. Shared vaults in rContact and
+rCamMonitor otherwise use Settings → Shared. See [Connecting the apps](#connecting-the-apps).
 
 ```bash
 # URL once per server, in /etc/rvault-sync/sync.env (chmod 600):
@@ -298,27 +355,45 @@ is never logged. The public URL is logged at startup, shown on `/health` as
 RVAULT_SYNC_TUNNEL=1
 # optional: RVAULT_SYNC_TUNNEL_ROUTE=sync
 # optional self-hosted relay: RVAULT_SYNC_TUNNEL_API=https://tunnel.example.com
+# optional: RVAULT_SYNC_TUNNEL_DIR=/var/lib/rvault-sync/opentunnel
 ```
+
+Or: `rvault-sync-server --tunnel` (optional `--tunnel-route`, `--tunnel-api`,
+`--tunnel-dir`). `--tunnel` on its own turns it on.
 
 - Off by default. Linux and macOS only.
 - A random route name is generated once and reused so the URL stays stable
-  across restarts. Pass `--tunnel-route` for a fixed name. The route name is
-  **not** authentication.
+  across restarts. Pass `--tunnel-route` for a fixed name. `@` uses the
+  tunnel hostname itself. The route name is **not** authentication.
 - If the relay is down, the server keeps serving on `--bind` and retries with
   backoff.
+- Once the identity exists, `GET /health` includes `tunnel_url` and
+  `tunnel_connected`. `tunnel status` prints the same public URL and never
+  the private key.
 - Once the tunnel is on, loopback is not trusted. Vault tokens still apply to
   every request. Tunnelled connections use a separate loopback listener that
   requires PROXY protocol so the visitor address is known; local `/health`
   checks on `--bind` are unchanged.
 - The tunnel hostname appears in public certificate-transparency logs.
+  Knowing the URL is not enough: tokens are still required.
+- If you use a relay you run yourself, set `RVAULT_SYNC_TUNNEL_API` (or
+  `OPENTUNNEL_API`). The hosted default is `https://opentunnel.xyz`.
+- Put the tunnel URL in the apps and in `RVAULT_SYNC_PUBLIC_URL` for invites.
+  Back up the `opentunnel` directory next to the database if you want the
+  same hostname after a restore.
+
+If you already have a DNS name and HTTPS, keep using that. The tunnel is for
+a machine with no public address.
 
 ## Proxmox LXC + Caddy setup
 
 The server is tiny, so an unprivileged LXC container is ideal.
 
 1. **Create the container** (Proxmox UI → *Create CT*): Debian 12 template,
-   *Unprivileged container*, 1 core, 512 MB RAM, 4 GB disk. Give it a DNS
-   name such as `sync.example.com` with ports 80/443 forwarded to it.
+   *Unprivileged container*, 1 core, 512 MB RAM, 4 GB disk. If you will use
+   your own domain, give it a DNS name such as `sync.example.com` with ports
+   80/443 forwarded to it. If the machine has no public IP, skip that and use
+   the [reverse tunnel](#reverse-tunnel-no-public-ip) instead.
 2. **Inside the container** (`pct enter <id>`):
 
    ```bash
@@ -347,15 +422,13 @@ The server is tiny, so an unprivileged LXC container is ideal.
 3. **HTTPS:** copy [`deploy/Caddyfile.example`](deploy/Caddyfile.example) to
    `/etc/caddy/Caddyfile`, replace `sync.example.com`, and
    `systemctl reload caddy`. Caddy gets and renews the certificate itself.
-   (If the container is only reached over your LAN or Tailscale you can skip
-   Caddy.)
+   (If the container is only reached over your LAN or Tailscale, or through
+   the reverse tunnel, you can skip Caddy.)
 4. **Issue tokens:**
    `sudo -u rvault-sync rvault-sync-server token create <vault_id> --app rContact --label "Laptop"`,
    then paste the server URL `https://sync.example.com` and the token into the
-   app's sync settings for that vault (rVaultWiki and rContact's main vault:
-   Settings → Sync; shared vaults in rContact and rCamMonitor: Settings → Shared).
-5. **Back up** `/var/lib/rvault-sync/` (encrypted data only) with your normal
-   Proxmox Backup Server job or `sqlite3 sync.sqlite ".backup …"`.
+   app (see [Connecting the apps](#connecting-the-apps)).
+5. **Back up** `/var/lib/rvault-sync/` as described in [Backups](#backups).
 
 One instance can serve every app. If you prefer separate instances per domain,
 run additional units with their own `--db`/`--bind` and add a Caddy block per
@@ -442,6 +515,41 @@ The timer runs daily with up to 2 h random delay. Overrides
 (`RVAULT_SYNC_UPDATE_BIN`, `_SERVICE`, `_HEALTH_URL`, …) can go in
 `/etc/rvault-sync/update.env`.
 
+## Backups
+
+Back up the data directory (`/var/lib/rvault-sync/` on Linux,
+`~/Library/Application Support/rvault-sync/` on a Mac). It holds encrypted
+records and token hashes. If the reverse tunnel is on, also keep the
+`opentunnel` directory next to the database so a restore keeps the same
+public URL.
+
+Use your normal backup job, or
+`sqlite3 sync.sqlite ".backup …"`. Stop the service if you copy the live
+`sync.sqlite` files by hand.
+
+## Troubleshooting
+
+- **`/health` does not answer.** Check `systemctl status rvault-sync-server`
+  (or `rvault-sync status` on a Mac) and the logs.
+- **The app is offline.** The address must be `https://` unless the server is
+  on localhost, a LAN or Tailscale. Confirm the proxy forwards to
+  `127.0.0.1:8787`, or that `tunnel status` / `/health` shows the tunnel URL.
+- **401 / unauthorized.** The token is missing, wrong, or for another vault.
+  Create a new token and enter it in the right settings screen
+  ([Connecting the apps](#connecting-the-apps)).
+- **403 `token_revoked`.** That token was revoked. Issue a new one.
+- **410 `vault_wiped`.** The shared vault was wiped; the app should delete its
+  local copy.
+- **Admin command says the database does not exist.** Pass `--db` or run as
+  the service user so it finds `/var/lib/rvault-sync/sync.sqlite`.
+- **Upload too large.** Raise `RVAULT_SYNC_MAX_CIPHERTEXT_MIB` /
+  `RVAULT_SYNC_MAX_BODY_MIB` and the proxy body limit, then restart.
+- **`invite create` asks for a URL.** Set `RVAULT_SYNC_PUBLIC_URL` to the
+  public `https://` address, including the tunnel URL if that is how devices
+  connect.
+
+More: [manual troubleshooting](https://mjoconr.github.io/rVaultSync/troubleshooting.html).
+
 ## Upgrading in place from rcontact-sync-server
 
 rVaultSync reads an `rcontact-sync-server` v0.3.x (or `rvaultwiki-sync-server`)
@@ -516,7 +624,8 @@ the full shared-vault protocol.
 - Not independently audited. `cargo audit` and strict clippy run in CI.
 - With the reverse tunnel enabled, treat the public URL as reachable by anyone
   who learns it. The hostname is listed in certificate-transparency logs.
-  Loopback is not a trust boundary.
+  A route name is not authentication. Tokens are still required. Loopback is
+  not a trust boundary.
 
 ## Development
 
