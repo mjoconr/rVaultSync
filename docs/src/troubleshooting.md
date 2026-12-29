@@ -12,6 +12,7 @@ If there is no answer, check that the service is running (`systemctl status rvau
 
 - Check the server address in the app. It must start with `https://` unless the server is on localhost, your local network or Tailscale.
 - Check that the HTTPS proxy is running and forwards to `127.0.0.1:8787`.
+- If you use the reverse tunnel, check the logs for the public URL, or run `tunnel status`. The server keeps serving locally if the relay is down and retries the tunnel.
 - Check that the token is still valid: `token list`. A rotated or revoked token stops working.
 
 ## "401" or unauthorized

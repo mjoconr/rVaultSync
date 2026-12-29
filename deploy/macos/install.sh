@@ -394,6 +394,10 @@ RVAULT_SYNC_DB="$DB_FILE"
 RVAULT_SYNC_BIND=127.0.0.1:8787
 # Public https:// address of this server, put into invite codes (admin only):
 # RVAULT_SYNC_PUBLIC_URL=https://sync.example.com
+# Optional reverse tunnel (off by default; Linux and macOS):
+# RVAULT_SYNC_TUNNEL=1
+# RVAULT_SYNC_TUNNEL_API=https://tunnel.example.com
+# RVAULT_SYNC_TUNNEL_ROUTE=sync
 # Optional legacy token accepted for all vaults (>= 16 chars):
 # RVAULT_SYNC_TOKEN=
 EOF

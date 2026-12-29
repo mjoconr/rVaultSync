@@ -7,6 +7,7 @@
 - [Installing](install.md)
 - [Configuration](configuration.md)
 - [Running the server](running.md)
+- [Reverse tunnel (no public IP)](tunnel.md)
 - [Managing vaults and tokens (CLI)](cli.md)
 - [Admin terminal UI](tui.md)
 - [Invite codes](invites.md)

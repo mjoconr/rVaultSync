@@ -11,6 +11,8 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::tunnel::TunnelRuntime;
+
 use axum::{
     extract::{DefaultBodyLimit, Path as UrlPath, Query, State},
     http::{header::HeaderName, HeaderMap, HeaderValue, StatusCode},
@@ -30,7 +32,9 @@ use sha2::{Digest, Sha256};
 pub mod events;
 pub mod invite;
 pub mod protocol;
+pub mod proxy_protocol;
 pub mod store;
+pub mod tunnel;
 use events::{EventHub, LiveEvent, Subscription, VaultEvent};
 use protocol::{
     CreateInviteRequest, CreateInviteResponse, CreateVaultRequest, CreateVaultResponse, Envelope,
@@ -181,6 +185,7 @@ pub struct AppState {
     auth: AuthConfig,
     limits: Limits,
     events: Arc<EventHub>,
+    tunnel: Arc<TunnelRuntime>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -267,11 +272,22 @@ pub fn state(conn: Connection, auth: AuthConfig) -> SharedState {
 
 /// Server state with custom size ceilings.
 pub fn state_with_limits(conn: Connection, auth: AuthConfig, limits: Limits) -> SharedState {
+    state_with_tunnel(conn, auth, limits, Arc::new(TunnelRuntime::default()))
+}
+
+/// Server state that also publishes optional reverse-tunnel status on `/health`.
+pub fn state_with_tunnel(
+    conn: Connection,
+    auth: AuthConfig,
+    limits: Limits,
+    tunnel: Arc<TunnelRuntime>,
+) -> SharedState {
     Arc::new(AppState {
         db: Mutex::new(conn),
         auth,
         limits,
         events: Arc::new(EventHub::default()),
+        tunnel,
     })
 }
 
@@ -318,11 +334,68 @@ pub fn router(state: SharedState) -> Router {
 
 /// Serve on an already-bound listener (used by `main` and integration tests).
 pub async fn serve(listener: tokio::net::TcpListener, state: SharedState) -> std::io::Result<()> {
+    serve_with_shutdown(listener, state, std::future::pending()).await
+}
+
+/// Serve until `shutdown` completes, then finish in-flight requests.
+pub async fn serve_with_shutdown(
+    listener: tokio::net::TcpListener,
+    state: SharedState,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown)
     .await
+}
+
+/// Serve the tunnel listener. Every connection must present a PROXY header
+/// from a loopback peer (the embedded OpenTunnel client). The visitor address
+/// from that header becomes `ConnectInfo`; it is never treated as proof that
+/// the caller is local, and token auth still applies to every vault request.
+pub async fn serve_proxy(
+    listener: tokio::net::TcpListener,
+    state: SharedState,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    // ConnectInfo is omitted: handlers never trust the peer address, and a
+    // custom PROXY listener cannot use axum's TcpListener ConnectInfo impl.
+    axum::serve(ProxyListener::new(listener), router(state))
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
+struct ProxyListener {
+    inner: tokio::net::TcpListener,
+}
+
+impl ProxyListener {
+    fn new(inner: tokio::net::TcpListener) -> Self {
+        Self { inner }
+    }
+}
+
+impl axum::serve::Listener for ProxyListener {
+    type Io = crate::proxy_protocol::PrefixedStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match tunnel::accept_proxied(&self.inner).await {
+                Ok(pair) => return pair,
+                Err(e) => {
+                    tracing::error!("tunnel listener accept failed: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
 }
 
 struct ApiError {
@@ -578,10 +651,18 @@ fn latest_seq(conn: &Connection, vault_id: &str) -> rusqlite::Result<i64> {
     )
 }
 
-async fn health() -> impl IntoResponse {
-    Json(
-        serde_json::json!({"status": "ok", "service": "rvault-sync-server", "version": env!("CARGO_PKG_VERSION")}),
-    )
+async fn health(State(state): State<SharedState>) -> impl IntoResponse {
+    let mut body = serde_json::json!({
+        "status": "ok",
+        "service": "rvault-sync-server",
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    let (url, connected) = state.tunnel.snapshot();
+    if let Some(url) = url {
+        body["tunnel_url"] = serde_json::Value::String(url);
+        body["tunnel_connected"] = serde_json::Value::Bool(connected);
+    }
+    Json(body)
 }
 
 #[derive(Deserialize)]

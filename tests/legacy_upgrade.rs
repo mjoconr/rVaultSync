@@ -221,6 +221,10 @@ fn spawn(envs: &[(&str, String)]) -> Server {
             "TOKEN_FILE",
             "MAX_CIPHERTEXT_MIB",
             "MAX_BODY_MIB",
+            "TUNNEL",
+            "TUNNEL_API",
+            "TUNNEL_ROUTE",
+            "TUNNEL_DIR",
         ] {
             cmd.env_remove(format!("{p}{k}"));
         }

@@ -33,6 +33,8 @@ interactive terminal UI.
   push, 50 000 records per push) so wiki attachments fit alongside contacts.
 - Hardened **systemd** unit, **Caddy** example, and a checksum-verifying
   **auto-updater with rollback**.
+- Optional **OpenTunnel reverse tunnel** so a machine with no public IP can
+  still be reached over HTTPS. Off by default. See [Reverse tunnel](#reverse-tunnel-no-public-ip).
 
 ## Contents
 
@@ -42,6 +44,7 @@ interactive terminal UI.
 - [CLI reference](#cli-reference)
 - [Admin TUI](#admin-tui)
 - [Inviting a remote user (one-step invite codes)](#inviting-a-remote-user-one-step-invite-codes)
+- [Reverse tunnel (no public IP)](#reverse-tunnel-no-public-ip)
 - [Proxmox LXC + Caddy setup](#proxmox-lxc--caddy-setup)
 - [macOS](#macos)
 - [Automatic updates](#automatic-updates)
@@ -77,7 +80,7 @@ that vault. Vault, record and device ids are 1–128 chars of `A-Z a-z 0-9 - _`.
 
 | Endpoint | Body / response |
 |---|---|
-| `GET /health` | `{"status":"ok","service":"rvault-sync-server","version":"…"}` |
+| `GET /health` | `{"status":"ok","service":"rvault-sync-server","version":"…"}`. With a reverse tunnel identity, also `tunnel_url` and `tunnel_connected` |
 | `GET /v1/vaults/{vault_id}/pull?since={seq}[&limit={n}]` | `PullResponse {envelopes:[{seq, record_id, device_id, updated_at, deleted, ciphertext}], latest_seq, has_more}` — `limit` is optional, clamped to `1..=500`, default `500` |
 | `POST /v1/vaults/{vault_id}/push` | `PushRequest {base_seq, envelopes:[{record_id, device_id, updated_at, deleted, ciphertext}]}` → `PushResponse {accepted, latest_seq}` |
 | `GET /v1/vaults/{vault_id}/events` | Server-Sent Events stream of live-update wake-ups (see [Live updates](#live-updates-sse)) |
@@ -163,6 +166,10 @@ empty), so existing environment files keep working.
 | `--token-file` | `RVAULT_SYNC_TOKEN_FILE` | – | File whose first line is such a token |
 | `--vault-tokens` | `RVAULT_SYNC_TOKENS` | – | Optional legacy per-vault tokens `vault_id=token,…` |
 | `invite create --url` | `RVAULT_SYNC_PUBLIC_URL` | – | Public `https://` address of this server, put into invite codes (see [Inviting a remote user](#inviting-a-remote-user-one-step-invite-codes)). Only the admin commands read it; the server itself ignores it |
+| `--tunnel` | `RVAULT_SYNC_TUNNEL` | off | Publish this server through an OpenTunnel reverse tunnel (Linux and macOS) |
+| `--tunnel-api` | `RVAULT_SYNC_TUNNEL_API` | `https://opentunnel.xyz` | Relay API URL for a self-hosted OpenTunnel relay (`OPENTUNNEL_API` is also read) |
+| `--tunnel-route` | `RVAULT_SYNC_TUNNEL_ROUTE` | random, saved | Route label in the public URL |
+| `--tunnel-dir` | `RVAULT_SYNC_TUNNEL_DIR` | next to `--db` | Directory for the tunnel identity and private key |
 
 Per-vault **database tokens** (below) are the recommended way to grant access;
 env/flag tokens need a restart to change and work alongside them. Set
@@ -200,6 +207,8 @@ $S creator-token list                       # never shows token values
 $S creator-token revoke <token_id>
 
 $S invite create [--url https://sync.example.com] [--app rcontact] [--label "Brother"] [--json]
+
+$S tunnel status                            # public reverse-tunnel URL, never the private key
 ```
 
 `token create` / `token rotate` print the new token **once** on stdout (all
@@ -274,6 +283,34 @@ $S invite create --url https://sync.example.com --app rvaultwiki --json
 password or encryption key, so the server and the invite stay zero-knowledge.
 It **does** contain the bearer token, so treat it like a password: send it over
 a private channel. Anyone holding it can sync that vault's (encrypted) data.
+
+## Reverse tunnel (no public IP)
+
+`--tunnel` / `RVAULT_SYNC_TUNNEL=1` publishes the server through
+[OpenTunnel](https://opentunnel.xyz). The client is embedded: no extra daemon.
+TLS terminates in this process, so the relay cannot read vault traffic. The
+certificate private key stays under the data directory (`0700` / `0600`) and
+is never logged. The public URL is logged at startup, shown on `/health` as
+`tunnel_url`, and printed by `tunnel status`.
+
+```bash
+# /etc/rvault-sync/sync.env
+RVAULT_SYNC_TUNNEL=1
+# optional: RVAULT_SYNC_TUNNEL_ROUTE=sync
+# optional self-hosted relay: RVAULT_SYNC_TUNNEL_API=https://tunnel.example.com
+```
+
+- Off by default. Linux and macOS only.
+- A random route name is generated once and reused so the URL stays stable
+  across restarts. Pass `--tunnel-route` for a fixed name. The route name is
+  **not** authentication.
+- If the relay is down, the server keeps serving on `--bind` and retries with
+  backoff.
+- Once the tunnel is on, loopback is not trusted. Vault tokens still apply to
+  every request. Tunnelled connections use a separate loopback listener that
+  requires PROXY protocol so the visitor address is known; local `/health`
+  checks on `--bind` are unchanged.
+- The tunnel hostname appears in public certificate-transparency logs.
 
 ## Proxmox LXC + Caddy setup
 
@@ -477,6 +514,9 @@ the full shared-vault protocol.
   revoke tokens on vault B.
 - Error responses are fixed strings — no paths or SQL errors leak.
 - Not independently audited. `cargo audit` and strict clippy run in CI.
+- With the reverse tunnel enabled, treat the public URL as reachable by anyone
+  who learns it. The hostname is listed in certificate-transparency logs.
+  Loopback is not a trust boundary.
 
 ## Development
 

@@ -28,6 +28,8 @@ curl -s http://127.0.0.1:8787/health
 
 In production the server should be reached over **HTTPS**. Apps refuse plain `http://` except for localhost, local network addresses and Tailscale addresses.
 
+If the machine has no public IP, you can turn on the optional [reverse tunnel](tunnel.md). The public URL is an `https://` address.
+
 In the app, enter the server address (for example `https://sync.example.com`) and the vault's token in that app's sync settings. The **Vault ID** shown there is the id the server uses for that vault.
 
 Where those settings live depends on the app:

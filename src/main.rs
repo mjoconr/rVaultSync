@@ -20,8 +20,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use rvault_sync_server::tunnel::{
+    load_public_identity, parse_bool, resolve_api_url, validate_route_name, TunnelConfig,
+    TunnelRuntime,
+};
 use rvault_sync_server::{
-    open_db, open_existing_db, serve, state_with_limits, store, AuthConfig, Limits,
+    open_db, open_existing_db, serve_proxy, serve_with_shutdown, state_with_tunnel, store,
+    AuthConfig, Limits,
 };
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
@@ -115,6 +120,29 @@ struct ServeArgs {
     /// Max size of one push request body, in MiB.
     #[arg(long, env = "RVAULT_SYNC_MAX_BODY_MIB", default_value_t = 160)]
     max_body_mib: usize,
+    /// Publish this server through an OpenTunnel reverse tunnel (off by default).
+    #[arg(
+        long,
+        env = "RVAULT_SYNC_TUNNEL",
+        default_value = "false",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = parse_bool_flag
+    )]
+    tunnel: bool,
+    /// OpenTunnel relay API URL (self-hosted relays). Also honours OPENTUNNEL_API.
+    #[arg(long, env = "RVAULT_SYNC_TUNNEL_API")]
+    tunnel_api: Option<String>,
+    /// Fixed tunnel route name. Default: a persisted random 16-character name.
+    #[arg(long, env = "RVAULT_SYNC_TUNNEL_ROUTE")]
+    tunnel_route: Option<String>,
+    /// Directory for the tunnel identity and key (default: next to --db).
+    #[arg(long, env = "RVAULT_SYNC_TUNNEL_DIR")]
+    tunnel_dir: Option<PathBuf>,
+}
+
+fn parse_bool_flag(s: &str) -> Result<bool, String> {
+    parse_bool(s)
 }
 
 #[derive(Subcommand, Debug)]
@@ -136,6 +164,15 @@ enum Cmd {
     /// Create one-step invite codes (server URL + new vault + token in one string).
     #[command(subcommand)]
     Invite(InviteCmd),
+    /// Show the persisted reverse-tunnel public URL (never the private key).
+    #[command(subcommand)]
+    Tunnel(TunnelCmd),
+}
+
+#[derive(Subcommand, Debug)]
+enum TunnelCmd {
+    /// Print the public tunnel URL saved under the data directory.
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -365,6 +402,10 @@ fn main() -> ExitCode {
             let db = admin_db(cli.db);
             open_existing_db(&db).and_then(|conn| cli::creator_token(&conn, c))
         }
+        Some(Cmd::Tunnel(TunnelCmd::Status)) => {
+            let db = admin_db(cli.db.clone());
+            tunnel_status(&db, cli.serve.tunnel_dir.as_deref())
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -413,6 +454,58 @@ fn build_auth(args: &ServeArgs) -> Result<AuthConfig, String> {
     Ok(auth)
 }
 
+fn tunnel_config(db: &Path, args: &ServeArgs) -> Result<TunnelConfig, String> {
+    if let Some(name) = args
+        .tunnel_route
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_route_name(name)?;
+    }
+    let identity_dir = args
+        .tunnel_dir
+        .clone()
+        .unwrap_or_else(|| TunnelConfig::default_identity_dir(db));
+    Ok(TunnelConfig {
+        enabled: args.tunnel,
+        api: resolve_api_url(args.tunnel_api.as_deref())?,
+        route: args
+            .tunnel_route
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        identity_dir,
+    })
+}
+
+fn tunnel_status(db: &Path, tunnel_dir: Option<&Path>) -> Result<(), String> {
+    let dir = tunnel_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| TunnelConfig::default_identity_dir(db));
+    match load_public_identity(&dir)? {
+        Some(id) => {
+            println!("{}", id.url);
+            eprintln!("hostname  {}", id.hostname);
+            if !id.route.is_empty() {
+                eprintln!("route     {}", id.route);
+            }
+            eprintln!("identity  {}", dir.display());
+            eprintln!(
+                "The route name is not authentication. Anyone with the URL can reach the \
+                 server; vault tokens are still required. The hostname appears in public \
+                 certificate-transparency logs."
+            );
+            Ok(())
+        }
+        None => Err(format!(
+            "no tunnel identity in {} — start the server once with --tunnel",
+            dir.display()
+        )),
+    }
+}
+
 fn run_serve(db: Option<PathBuf>, args: ServeArgs) -> Result<(), String> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -422,6 +515,10 @@ fn run_serve(db: Option<PathBuf>, args: ServeArgs) -> Result<(), String> {
     let db = db.unwrap_or_else(|| PathBuf::from(SERVE_DEFAULT_DB));
     let auth = build_auth(&args)?;
     let limits = Limits::from_mib(args.max_ciphertext_mib, args.max_body_mib)?;
+    let tunnel = tunnel_config(&db, &args)?;
+    if tunnel.enabled && !cfg!(unix) {
+        return Err("OpenTunnel reverse tunnelling is supported on Linux and macOS only".into());
+    }
 
     let conn = open_db(&db).map_err(|e| format!("cannot open {}: {e}", db.display()))?;
     let db_tokens = store::active_token_count(&conn).map_err(|e| e.to_string())?;
@@ -448,9 +545,62 @@ fn run_serve(db: Option<PathBuf>, args: ServeArgs) -> Result<(), String> {
             args.max_ciphertext_mib,
             args.max_body_mib,
         );
-        tokio::select! {
-            r = serve(listener, state_with_limits(conn, auth, limits)) => r.map_err(|e| e.to_string())?,
-            _ = shutdown_signal() => tracing::info!("shutting down"),
+        let runtime = std::sync::Arc::new(TunnelRuntime::default());
+        let state = state_with_tunnel(conn, auth, limits, runtime.clone());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let shutdown_tx_signal = shutdown_tx.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            tracing::info!("shutting down");
+            let _ = shutdown_tx_signal.send(true);
+        });
+
+        let local_shutdown = {
+            let mut rx = shutdown_rx.clone();
+            async move {
+                let _ = rx.wait_for(|stop| *stop).await;
+            }
+        };
+
+        if tunnel.enabled {
+            tracing::warn!(
+                "reverse tunnel enabled: loopback is not trusted; every vault request still needs a token"
+            );
+            let proxy = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|e| format!("cannot bind tunnel listener: {e}"))?;
+            let target = proxy
+                .local_addr()
+                .map_err(|e| format!("tunnel listener address: {e}"))?;
+            tracing::info!("tunnel listener on {target} (PROXY protocol required)");
+            let proxy_shutdown = {
+                let mut rx = shutdown_rx.clone();
+                async move {
+                    let _ = rx.wait_for(|stop| *stop).await;
+                }
+            };
+            let tunnel_shutdown = shutdown_rx.clone();
+            let tunnel_task = tokio::spawn(rvault_sync_server::tunnel::run_tunnel(
+                tunnel,
+                target,
+                runtime,
+                tunnel_shutdown,
+            ));
+            let proxy_state = state.clone();
+            let proxy_task = tokio::spawn(serve_proxy(proxy, proxy_state, proxy_shutdown));
+            let local = serve_with_shutdown(listener, state, local_shutdown).await;
+            let _ = shutdown_tx.send(true);
+            let _ = tunnel_task.await;
+            match proxy_task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!("tunnel listener stopped: {e}"),
+                Err(e) => tracing::warn!("tunnel listener task: {e}"),
+            }
+            local.map_err(|e| e.to_string())?;
+        } else {
+            serve_with_shutdown(listener, state, local_shutdown)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     })
@@ -501,6 +651,40 @@ mod tests {
         assert!(matches!(c.cmd, Some(Cmd::Admin)));
         let c = Cli::try_parse_from(["x", "vault", "set-meta", "v1", "--app", "rContact"]).unwrap();
         assert!(matches!(c.cmd, Some(Cmd::Vault(VaultCmd::Tag { .. }))));
+        let c = Cli::try_parse_from(["x", "tunnel", "status"]).unwrap();
+        assert!(matches!(c.cmd, Some(Cmd::Tunnel(TunnelCmd::Status))));
+    }
+
+    #[test]
+    fn tunnel_is_off_by_default_and_flags_parse() {
+        let c = Cli::try_parse_from(["x"]).unwrap();
+        if std::env::var_os("RVAULT_SYNC_TUNNEL").is_none() {
+            assert!(!c.serve.tunnel);
+        }
+        let c = Cli::try_parse_from([
+            "x",
+            "serve",
+            "--tunnel",
+            "--tunnel-api",
+            "https://tunnel.example.com",
+            "--tunnel-route",
+            "sync",
+        ])
+        .unwrap();
+        let Some(Cmd::Serve(a)) = c.cmd else { panic!() };
+        assert!(a.tunnel);
+        assert_eq!(a.tunnel_api.as_deref(), Some("https://tunnel.example.com"));
+        assert_eq!(a.tunnel_route.as_deref(), Some("sync"));
+        let cfg = tunnel_config(Path::new("/var/lib/rvault-sync/sync.sqlite"), &a).unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.api, "https://tunnel.example.com");
+        assert_eq!(cfg.route.as_deref(), Some("sync"));
+        assert_eq!(
+            cfg.identity_dir,
+            PathBuf::from("/var/lib/rvault-sync/opentunnel")
+        );
+        let bad = Cli::try_parse_from(["x", "--tunnel-route", "Not Valid"]).unwrap();
+        assert!(tunnel_config(Path::new("sync.sqlite"), &bad.serve).is_err());
     }
 
     #[test]

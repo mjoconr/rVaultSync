@@ -56,3 +56,11 @@ $S creator-token revoke <token_id>
 ```
 
 Give the token only to a trusted device. Use it to create a shared vault in the app (rContact and rCamMonitor: **Settings → Shared → Create Shared Vault**). Details: [Shared vaults and creator tokens](shared-vaults.md).
+
+## Reverse tunnel
+
+If the server was started with `--tunnel`, print the saved public URL (never the private key):
+
+```bash
+$S tunnel status
+```
