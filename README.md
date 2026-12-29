@@ -121,8 +121,9 @@ the vault's own master password. Tokens are shown once.
 | Creator token | — | Settings → Shared → Create Shared Vault | Settings → Shared → Create Shared Vault |
 | Administrator invite (`rvault-invite:v1:…`) | Settings → Sync | Settings → Sync | Settings → Shared |
 
-rContact shared vaults: save the creator token in **Settings → Shared**, then
-**Create Shared Vault**. The owner invites members from the shared-vault card.
+rContact and rCamMonitor shared vaults: save the creator token on the
+**Creator token** card in **Settings → Shared**, then **Create Shared Vault**.
+The owner invites members from the shared-vault card.
 Someone joining a member invite (`rvault-join:v1:…`) uses
 **Settings → Shared → Join with Invite**. Details:
 [Connecting the apps](https://mjoconr.github.io/rVaultSync/apps.html).

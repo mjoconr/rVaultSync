@@ -58,6 +58,7 @@ Owners can list members, revoke one member, or wipe the shared vault for every c
 
 - The personal vault syncs from **Settings → Sync**.
 - Shared vaults are **Settings → Shared**: **Create Shared Vault**, **Join with Invite**, members and invites.
+- Save the creator token on the **Creator token** card with **Save Creator Token** (or **Remove Creator Token**), or enter **rVaultSync server URL (optional)** and **Creator token (optional)** in **Create Shared Vault**.
 - An administrator invite for a shared vault is pasted in **Settings → Shared**.
 
 ## After connecting
