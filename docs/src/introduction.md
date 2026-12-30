@@ -43,7 +43,7 @@ The health check answers, so the sync server is ready for the next page.
 ![Health check showing status ok.](introduction-done-linux.png)
 
 ```text
-{"service":"rvault-sync-server","status":"ok","version":"0.5.2"}
+{"service":"rvault-sync-server","status":"ok","version":"0.5.3"}
 ```
 
 Start with [Install the sync server](install.md). Then [Connecting the apps](apps.md).
@@ -59,6 +59,6 @@ There is no web admin page. You manage vaults over SSH with commands or the admi
 
 If a vault is only on one device and never syncs, you do not need this server.
 
-This manual describes rVaultSync 0.5.2.
+This manual describes rVaultSync 0.5.3.
 
 </details>

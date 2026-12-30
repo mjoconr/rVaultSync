@@ -12,7 +12,7 @@ sudo -u rvault-sync rvault-sync-server token list
 
 ```text
 TOKEN ID          VAULT ID                               ROLE     LABEL                STATUS
-e36b6f38738429e0  family-contacts                        owner    Laptop               ACTIVE
+9e35c000b7611679  family-contacts                        owner    Laptop               ACTIVE
 ```
 
 2. List vaults and confirm each vault has its own tokens.

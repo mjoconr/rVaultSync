@@ -537,7 +537,7 @@ def main() -> None:
             '"status":"ok"',
             "linux",
         )
-        shot_cli("running-done", "rvault-sync-server --version", version_out, "0.5.2", "linux")
+        shot_cli("running-done", "rvault-sync-server --version", version_out, "0.5.3", "linux")
 
         # Extra demo vaults.
         run_cli(

@@ -1,7 +1,7 @@
 $ rvault-sync-server invite create --url https://sync.example.com --app rcontact --label "Guest"
-New invite for vault de42b643-ccd8-433d-b9b6-9d993d3c633a:
+New invite for vault 7861a4cc-b47e-4cc8-83b3-badbae6dcd27:
   server   https://sync.example.com
-  token id d7a650466c39cb0a
+  token id 0ede37bf62a7df43
   app      rcontact
   label    Guest
 
@@ -11,4 +11,4 @@ This invite contains the vault's bearer token, shown only here: send it over a p
 It never contains a password or encryption key — the person joining sets their own master password.
 Paste the code into the app to join this vault.
 rVaultWiki and rContact: Settings → Sync. rCamMonitor: Settings → Shared → Join with Invite.
-Revoke it any time with: rvault-sync-server token revoke d7a650466c39cb0a
+Revoke it any time with: rvault-sync-server token revoke 0ede37bf62a7df43

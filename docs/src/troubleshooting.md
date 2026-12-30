@@ -11,7 +11,7 @@ curl -s http://127.0.0.1:8787/health
 ![Health check used when sync fails.](troubleshooting-done-linux.png)
 
 ```text
-{"service":"rvault-sync-server","status":"ok","version":"0.5.2"}
+{"service":"rvault-sync-server","status":"ok","version":"0.5.3"}
 ```
 
 2. If an admin command cannot find the database, the error looks like this.

@@ -1,4 +1,4 @@
 {
   "command": "rvault-sync-server --version",
-  "output": "rvault-sync-server 0.5.2\n"
+  "output": "rvault-sync-server 0.5.3\n"
 }

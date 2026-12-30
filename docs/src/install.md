@@ -8,10 +8,10 @@ You get rVaultSync installed and ready to make the first vault token.
 rvault-sync-server --version
 ```
 
-![Version line for rvault-sync-server 0.5.2.](install-1-linux.png)
+![Version line for rvault-sync-server 0.5.3.](install-1-linux.png)
 
 ```text
-rvault-sync-server 0.5.2
+rvault-sync-server 0.5.3
 ```
 
 2. Read the command list.
@@ -35,7 +35,7 @@ sudo -u rvault-sync rvault-sync-server token create family-contacts --app rConta
 ![New token output for vault family-contacts, with a placeholder token.](install-3-linux.png)
 
 ```text
-New token e36b6f38738429e0 for vault family-contacts (Laptop):
+New token 9e35c000b7611679 for vault family-contacts (Laptop):
 
 rvs_EXAMPLE_TOKEN_DO_NOT_USE
 ```

@@ -11,7 +11,7 @@ sudo -u rvault-sync rvault-sync-server creator-token create --label "Alex phone"
 ![Creator token output with a placeholder token.](shared-vaults-1-linux.png)
 
 ```text
-New creator token 9a115517b942a2d5 (Alex phone):
+New creator token f9cbeb8ff3ed9e6d (Alex phone):
 
 rvs_EXAMPLE_TOKEN_DO_NOT_USE
 ```
@@ -26,7 +26,7 @@ sudo -u rvault-sync rvault-sync-server creator-token list
 
 ```text
 TOKEN ID          LABEL                CREATED               LAST USED             EXPIRES               VAULTS  STATUS
-9a115517b942a2d5  Alex phone           2026-12-30 00:08 UTC  -                     2027-03-30 00:08 UTC       0  ACTIVE
+f9cbeb8ff3ed9e6d  Alex phone           2026-12-30 00:35 UTC  -                     2027-03-30 00:35 UTC       0  ACTIVE
 ```
 
 3. Give the token only to that trusted device. In rContact or rCamMonitor, save it under **Settings → Shared**.

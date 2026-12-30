@@ -27,7 +27,7 @@ sudo -u rvault-sync rvault-sync-server token list
 
 ```text
 TOKEN ID          VAULT ID                               ROLE     LABEL                CREATED               LAST USED             STATUS
-e36b6f38738429e0  family-contacts                        owner    Laptop               2026-12-30 00:08 UTC  -                     ACTIVE
+9e35c000b7611679  family-contacts                        owner    Laptop               2026-12-30 00:35 UTC  -                     ACTIVE
 ```
 
 3. Give a vault a short note.

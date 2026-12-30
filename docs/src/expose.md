@@ -11,7 +11,7 @@ curl -s http://127.0.0.1:8787/health
 ![Local health check answering ok.](expose-done-linux.png)
 
 ```text
-{"service":"rvault-sync-server","status":"ok","version":"0.5.2"}
+{"service":"rvault-sync-server","status":"ok","version":"0.5.3"}
 ```
 
 2. Put the sample HTTPS file in front of it. Change `sync.example.com` to your name.
