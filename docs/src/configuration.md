@@ -27,10 +27,10 @@ curl -s http://127.0.0.1:8787/health
 
 The health check still answers with the version.
 
-![Health check showing version 0.5.3.](configuration-done-linux.png)
+![Health check showing version 0.5.4.](configuration-done-linux.png)
 
 ```text
-{"service":"rvault-sync-server","status":"ok","version":"0.5.3"}
+{"service":"rvault-sync-server","status":"ok","version":"0.5.4"}
 ```
 
 ## If it goes wrong

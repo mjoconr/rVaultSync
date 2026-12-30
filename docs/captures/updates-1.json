@@ -1,4 +1,4 @@
 {
   "command": "sqlite3 /var/lib/rvault-sync/sync.sqlite \".backup /var/lib/rvault-sync/sync.sqlite.bak\"",
-  "output": "-rw-r--r-- 1 ubuntu ubuntu 94208 Dec 30 00:35 /var/lib/rvault-sync/sync.sqlite.bak\n"
+  "output": "-rw-r--r-- 1 ubuntu ubuntu 94208 Dec 30 01:47 /var/lib/rvault-sync/sync.sqlite.bak\n"
 }

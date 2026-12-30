@@ -1,4 +1,4 @@
 {
   "command": "rvault-sync-server creator-token list",
-  "output": "TOKEN ID          LABEL                CREATED               LAST USED             EXPIRES               VAULTS  STATUS\nf9cbeb8ff3ed9e6d  Alex phone           2026-12-30 00:35 UTC  -                     2027-03-30 00:35 UTC       0  ACTIVE\n"
+  "output": "TOKEN ID          LABEL                CREATED               LAST USED             EXPIRES               VAULTS  STATUS\na4105e8738955c6d  Alex phone           2026-12-30 01:47 UTC  -                     2027-03-30 01:47 UTC       0  ACTIVE\n"
 }

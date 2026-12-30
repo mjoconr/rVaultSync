@@ -11,9 +11,9 @@ sudo -u rvault-sync rvault-sync-server invite create --url https://sync.example.
 ![Invite output with the invite code highlighted.](invites-1-linux.png)
 
 ```text
-New invite for vault 7861a4cc-b47e-4cc8-83b3-badbae6dcd27:
+New invite for vault 54dac6a3-d3c4-4e47-b905-b1603b9eb8c6:
   server   https://sync.example.com
-  token id 0ede37bf62a7df43
+  token id 85d1c3d513cc25fb
   app      rcontact
   label    Guest
 

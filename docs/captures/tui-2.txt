@@ -1,11 +1,11 @@
 $ press i
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│rVault Sync Server Admin  ·  v0.5.3  ·  DB demo/sync.sqlite  ·  4 vault(s)  ·  4 active token(s)  ·  times UTC                                                │
+│rVault Sync Server Admin  ·  v0.5.4  ·  DB demo/sync.sqlite  ·  4 vault(s)  ·  4 active token(s)  ·  times UTC                                                │
 │↑↓/jk move  Tab pane  n new token  a new vault+token  i new invite  e edit app/note  r rotate  x revoke  d delete vault  R refresh  q quit                    │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-┌ Vaults (4) ──────────────────────────────────────────────────────────────────────────┐┌ Tokens · 7861a4cc-b47e-4cc8-83b3-badbae6dcd27 · rcontact · Guest ────┐
+┌ Vaults (4) ──────────────────────────────────────────────────────────────────────────┐┌ Tokens · 54dac6a3-d3c4-4e47-b905-b1603b9eb8c6 · rcontact · Guest ────┐
 │  Vault ID             App          Records Size       Last sync       Tokens Note    ││  Token ID  Role    Label    Created          Last used        Status │
-│▶ 7861a4cc-b47e-4cc8-8 [rcontact]   0       0 B        -               1      Guest   ││  0ede37bf6 owner   Guest    2026-12-30 00:35 -                ACTIVE │
+│▶ 54dac6a3-d3c4-4e47-b [rcontact]   0       0 B        -               1      Guest   ││  85d1c3d51 owner   Guest    2026-12-30 01:47 -                ACTIVE │
 │  family-contacts      [rContact]   0       0 B        -               1      Family c││                                                                      │
 │  work-wiki            [rVaultWiki] 0       0 B        -               1      Work wik││                                                                      │
 │  yard-cameras         [rCamMonitor 0       0 B        -               1      Yard cam││                                                                      │

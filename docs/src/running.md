@@ -11,7 +11,7 @@ curl -s http://127.0.0.1:8787/health
 ![Health check with status ok highlighted.](running-1-linux.png)
 
 ```text
-{"service":"rvault-sync-server","status":"ok","version":"0.5.3"}
+{"service":"rvault-sync-server","status":"ok","version":"0.5.4"}
 ```
 
 2. Check the installed version.
@@ -20,10 +20,10 @@ curl -s http://127.0.0.1:8787/health
 rvault-sync-server --version
 ```
 
-![Version output rvault-sync-server 0.5.3.](running-done-linux.png)
+![Version output rvault-sync-server 0.5.4.](running-done-linux.png)
 
 ```text
-rvault-sync-server 0.5.3
+rvault-sync-server 0.5.4
 ```
 
 ## Done

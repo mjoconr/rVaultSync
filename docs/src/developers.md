@@ -11,7 +11,7 @@ curl -s http://127.0.0.1:8787/health
 ![Health JSON with the service name highlighted.](developers-1-linux.png)
 
 ```text
-{"service":"rvault-sync-server","status":"ok","version":"0.5.3"}
+{"service":"rvault-sync-server","status":"ok","version":"0.5.4"}
 ```
 
 ## Done

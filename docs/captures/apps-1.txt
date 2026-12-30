@@ -1,2 +1,2 @@
 $ curl -s http://127.0.0.1:8787/health
-{"service":"rvault-sync-server","status":"ok","version":"0.5.3"}
+{"service":"rvault-sync-server","status":"ok","version":"0.5.4"}

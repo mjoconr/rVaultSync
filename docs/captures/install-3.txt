@@ -1,5 +1,5 @@
 $ rvault-sync-server token create family-contacts --app rContact --label "Laptop"
-New token 9e35c000b7611679 for vault family-contacts (Laptop):
+New token b6dd898b91f9da0e for vault family-contacts (Laptop):
 
 rvs_EXAMPLE_TOKEN_DO_NOT_USE
 

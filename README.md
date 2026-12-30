@@ -6,7 +6,7 @@ The apps lock vault data on the device. The server stores only locked records. I
 
 **Manual:** [https://mjoconr.github.io/rVaultSync/](https://mjoconr.github.io/rVaultSync/)
 
-This README describes **v0.5.3**. Server setup lives in the manual.
+This README describes **v0.5.4**. Server setup lives in the manual.
 
 ## Check the sync server
 
@@ -17,7 +17,7 @@ curl -s http://127.0.0.1:8787/health
 ![Health check showing status ok.](docs/src/running-1-linux.png)
 
 ```text
-{"service":"rvault-sync-server","status":"ok","version":"0.5.3"}
+{"service":"rvault-sync-server","status":"ok","version":"0.5.4"}
 ```
 
 ## See your vaults

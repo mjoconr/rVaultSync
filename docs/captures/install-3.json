@@ -1,4 +1,4 @@
 {
   "command": "rvault-sync-server token create family-contacts --app rContact --label \"Laptop\"",
-  "output": "New token 9e35c000b7611679 for vault family-contacts (Laptop):\n\nrvs_EXAMPLE_TOKEN_DO_NOT_USE\n\nCopy it now: it is stored only as a SHA-256 hash and cannot be shown again.\nEnter it in the app's sync settings for this vault. It works immediately.\nrVaultWiki and rContact's main vault: Settings \u2192 Sync.\nShared vaults in rContact and rCamMonitor: Settings \u2192 Shared.\n"
+  "output": "New token b6dd898b91f9da0e for vault family-contacts (Laptop):\n\nrvs_EXAMPLE_TOKEN_DO_NOT_USE\n\nCopy it now: it is stored only as a SHA-256 hash and cannot be shown again.\nEnter it in the app's sync settings for this vault. It works immediately.\nrVaultWiki and rContact's main vault: Settings \u2192 Sync.\nShared vaults in rContact and rCamMonitor: Settings \u2192 Shared.\n"
 }
