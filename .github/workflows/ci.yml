@@ -49,4 +49,5 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
-      - run: shellcheck deploy/update.sh deploy/macos/install.sh deploy/macos/uninstall.sh
+      - run: shellcheck deploy/update.sh deploy/macos/install.sh deploy/macos/uninstall.sh deploy/update-guard-test.sh
+      - run: bash deploy/update-guard-test.sh

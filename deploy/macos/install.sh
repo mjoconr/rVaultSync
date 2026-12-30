@@ -354,9 +354,9 @@ cmd_install() {
       tar_url="$(jq -r --arg n "$asset" '.assets[] | select(.name == $n) | .browser_download_url' "$work/release.json")"
       sums_url="$(jq -r '.assets[] | select(.name == "SHA256SUMS") | .browser_download_url' "$work/release.json")"
     else
-      tag="$(grep -o '"tag_name": *"[^"]*"' "$work/release.json" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')"
-      tar_url="$(grep -o '"browser_download_url": *"[^"]*/'"$asset"'"' "$work/release.json" | head -1 | sed 's/.*"\(https[^"]*\)"$/\1/')"
-      sums_url="$(grep -o '"browser_download_url": *"[^"]*/SHA256SUMS"' "$work/release.json" | head -1 | sed 's/.*"\(https[^"]*\)"$/\1/')"
+      tag="$(grep -o '"tag_name": *"[^"]*"' "$work/release.json" | sed -n 1p | sed 's/.*"\([^"]*\)"$/\1/')"
+      tar_url="$(grep -o '"browser_download_url": *"[^"]*/'"$asset"'"' "$work/release.json" | sed -n 1p | sed 's/.*"\(https[^"]*\)"$/\1/')"
+      sums_url="$(grep -o '"browser_download_url": *"[^"]*/SHA256SUMS"' "$work/release.json" | sed -n 1p | sed 's/.*"\(https[^"]*\)"$/\1/')"
     fi
     if [ -z "$tag" ] || [ "$tag" = "null" ]; then die "no release tag found"; fi
     if [ -z "$tar_url" ] || [ "$tar_url" = "null" ]; then die "release $tag has no macOS asset $asset"; fi
@@ -370,11 +370,11 @@ cmd_install() {
   mkdir -p "$work/x"
   tar -xzf "$work/$asset" -C "$work/x"
   local new helper_src got
-  new="$(find "$work/x" -type f -name rvault-sync-server | head -1)"
+  new="$(find "$work/x" -type f -name rvault-sync-server | sed -n 1p)"
   [ -n "$new" ] || die "archive has no rvault-sync-server binary"
   chmod 0755 "$new"
   xattr -d com.apple.quarantine "$new" 2>/dev/null || true
-  helper_src="$(find "$work/x" -type f -path '*/deploy/macos/install.sh' | head -1)"
+  helper_src="$(find "$work/x" -type f -path '*/deploy/macos/install.sh' | sed -n 1p)"
   got="$("$new" --version 2>/dev/null | awk '{print $NF}' || true)"
   [ -n "$got" ] || die "downloaded binary does not run on this Mac"
   verify_signature "$new"

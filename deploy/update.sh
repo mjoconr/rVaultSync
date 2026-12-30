@@ -81,7 +81,7 @@ require_on_main() {
   if command -v jq >/dev/null 2>&1; then
     SHA="$(jq -r '.sha // empty' "$WORK/tag.json")"
   else
-    SHA="$(grep -o '"sha": *"[0-9a-f]\{40\}"' "$WORK/tag.json" | head -1 | sed 's/.*"\([0-9a-f]\{40\}\)"$/\1/')"
+    SHA="$(grep -o '"sha": *"[0-9a-f]\{40\}"' "$WORK/tag.json" | sed -n 1p | sed 's/.*"\([0-9a-f]\{40\}\)"$/\1/')"
   fi
   if [ -z "$SHA" ] || [ "$SHA" = "null" ]; then
     die "could not resolve release tag $tag to a commit"
@@ -94,7 +94,7 @@ require_on_main() {
   if command -v jq >/dev/null 2>&1; then
     STATUS="$(jq -r '.status // empty' "$WORK/compare.json")"
   else
-    STATUS="$(grep -o '"status": *"[a-z]*"' "$WORK/compare.json" | head -1 | sed 's/.*"\([a-z]*\)"$/\1/')"
+    STATUS="$(grep -o '"status": *"[a-z]*"' "$WORK/compare.json" | sed -n 1p | sed 's/.*"\([a-z]*\)"$/\1/')"
   fi
   case "$STATUS" in
     ahead|identical) log "main-only OK: ${tag} (${SHA}) is on main" ;;
@@ -119,9 +119,9 @@ if command -v jq >/dev/null 2>&1; then
   TAR_URL="$(jq -r --arg n "$ASSET" '.assets[] | select(.name == $n) | .browser_download_url' "$WORK/release.json")"
   SUMS_URL="$(jq -r '.assets[] | select(.name == "SHA256SUMS") | .browser_download_url' "$WORK/release.json")"
 else
-  TAG="$(grep -o '"tag_name": *"[^"]*"' "$WORK/release.json" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')"
-  TAR_URL="$(grep -o '"browser_download_url": *"[^"]*/'"$ASSET"'"' "$WORK/release.json" | head -1 | sed 's/.*"\(https[^"]*\)"$/\1/')"
-  SUMS_URL="$(grep -o '"browser_download_url": *"[^"]*/SHA256SUMS"' "$WORK/release.json" | head -1 | sed 's/.*"\(https[^"]*\)"$/\1/')"
+  TAG="$(grep -o '"tag_name": *"[^"]*"' "$WORK/release.json" | sed -n 1p | sed 's/.*"\([^"]*\)"$/\1/')"
+  TAR_URL="$(grep -o '"browser_download_url": *"[^"]*/'"$ASSET"'"' "$WORK/release.json" | sed -n 1p | sed 's/.*"\(https[^"]*\)"$/\1/')"
+  SUMS_URL="$(grep -o '"browser_download_url": *"[^"]*/SHA256SUMS"' "$WORK/release.json" | sed -n 1p | sed 's/.*"\(https[^"]*\)"$/\1/')"
 fi
 if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then die "no release tag found"; fi
 [ -n "$TAR_URL" ] || die "release $TAG has no asset named $ASSET"
@@ -160,7 +160,7 @@ fi
 
 mkdir -p "$WORK/x"
 tar -xzf "$WORK/$ASSET" -C "$WORK/x" --no-same-owner
-NEW="$(find "$WORK/x" -type f -name rvault-sync-server | head -1)"
+NEW="$(find "$WORK/x" -type f -name rvault-sync-server | sed -n 1p)"
 [ -n "$NEW" ] || die "archive has no rvault-sync-server binary"
 chmod 0755 "$NEW"
 GOT="$("$NEW" --version 2>/dev/null | awk '{print $NF}' || true)"
