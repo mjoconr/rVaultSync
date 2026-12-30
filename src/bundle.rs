@@ -4,13 +4,18 @@
 //! invites. The encrypted payload is uploaded once. Secrets stay off list
 //! responses and logs.
 
+use std::path::{Path, PathBuf};
+
 use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use zeroize::Zeroizing;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::store::{
-    self, clean_app, clean_label, from_hex32, get_creator_token, get_member_invite, now_ms,
-    random_hex32, to_hex, valid_id, AdminError, AdminResult,
+    self, clean_app, clean_label, from_hex32, get_creator_token, get_member_invite,
+    insert_owner_token_hash, now_ms, random_hex32, set_vault_meta, to_hex, uuid_v4, valid_id,
+    vault_is_wiped, vault_occupied, AdminError, AdminResult,
 };
 
 /// Default bundle lifetime: 48 hours.
@@ -41,6 +46,8 @@ pub const SALT_MIN_LEN: usize = 16;
 pub const SALT_MAX_LEN: usize = 64;
 /// Failed password proofs that burn a bundle.
 pub const MAX_BUNDLE_ATTEMPTS: i64 = 5;
+/// Concurrent redeem requests allowed at once.
+pub const MAX_CONCURRENT_REDEEMS: usize = 8;
 /// Default Argon2id parameters returned for unknown or closed ids.
 pub const DEFAULT_KDF_M: i64 = KDF_M_MIN;
 pub const DEFAULT_KDF_T: i64 = KDF_T_MIN;
@@ -304,6 +311,7 @@ pub fn create_bundle(
     expires_in_secs: Option<i64>,
     invites: &[BundleInviteRef],
 ) -> AdminResult<NewBundle> {
+    expire_due_bundles(conn)?;
     let creator = get_creator_token(conn, creator_id)?
         .ok_or_else(|| AdminError::CreatorTokenNotFound(creator_id.into()))?;
     if !creator.is_active() {
@@ -507,6 +515,492 @@ pub fn admin_revoke_bundle(conn: &mut Connection, bundle_id: &str) -> AdminResul
     let closed = close_bundle(&tx, bundle_id, BundleState::Revoked)?;
     tx.commit()?;
     Ok(closed)
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut k = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let hashed = Sha256::digest(key);
+        k[..32].copy_from_slice(&hashed);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    k.zeroize();
+    ipad.zeroize();
+    opad.zeroize();
+    outer.finalize().into()
+}
+
+/// Path of the HMAC key stored next to `db`.
+pub fn hmac_key_path(db: &Path) -> PathBuf {
+    let mut p = db.as_os_str().to_os_string();
+    p.push(".bundle-key");
+    PathBuf::from(p)
+}
+
+/// Load or create the 32-byte HMAC key as a 0600 file next to the database.
+pub fn load_or_create_hmac_key(db: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+    let path = hmac_key_path(db);
+    if path.is_file() {
+        let raw = std::fs::read(&path).map_err(|e| format!("cannot read bundle key: {e}"))?;
+        if raw.len() != 32 {
+            return Err("bundle key file is not 32 bytes".into());
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&raw);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("cannot tighten bundle key: {e}"))?;
+        }
+        return Ok(key);
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    store::sys_rng().fill_bytes(key.as_mut());
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("cannot create bundle key: {e}"))?;
+        f.write_all(key.as_ref())
+            .map_err(|e| format!("cannot write bundle key: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, key.as_ref()).map_err(|e| format!("cannot write bundle key: {e}"))?;
+    }
+    Ok(key)
+}
+
+/// Ephemeral key for in-memory databases.
+pub fn ephemeral_hmac_key() -> Zeroizing<[u8; 32]> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    store::sys_rng().fill_bytes(key.as_mut());
+    key
+}
+
+fn dummy_compare() {
+    let a = [0u8; 32];
+    let b = [1u8; 32];
+    let _ = a.ct_eq(&b);
+}
+
+fn hashes_eq(stored_hex: &str, presented_hex: &str) -> bool {
+    match (from_hex32(stored_hex), from_hex32(presented_hex)) {
+        (Some(a), Some(b)) => bool::from(a.ct_eq(&b)),
+        _ => {
+            dummy_compare();
+            false
+        }
+    }
+}
+
+fn auth_key_matches(stored_hash_hex: &str, auth_key_hex: &str) -> bool {
+    let Some(presented) = from_hex32(auth_key_hex) else {
+        dummy_compare();
+        return false;
+    };
+    let digest: [u8; 32] = Sha256::digest(presented).into();
+    hashes_eq(stored_hash_hex, &to_hex(&digest))
+}
+
+/// Params returned to a joining member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleParams {
+    pub salt: Vec<u8>,
+    pub kdf_m: i64,
+    pub kdf_t: i64,
+    pub kdf_p: i64,
+    pub expires_at: i64,
+}
+
+fn fake_params(key: &[u8; 32], id: &str) -> BundleParams {
+    let mac = hmac_sha256(key, id.as_bytes());
+    let mut exp_bytes = [0u8; 8];
+    exp_bytes.copy_from_slice(&mac[16..24]);
+    let span = 10 * 365 * 24 * 60 * 60 * 1000u64;
+    let expires_at = 1_700_000_000_000i64 + (u64::from_be_bytes(exp_bytes) % span) as i64;
+    BundleParams {
+        salt: mac[..16].to_vec(),
+        kdf_m: DEFAULT_KDF_M,
+        kdf_t: DEFAULT_KDF_T,
+        kdf_p: DEFAULT_KDF_P,
+        expires_at,
+    }
+}
+
+/// Close expired open and issued bundles.
+pub fn expire_due_bundles(conn: &Connection) -> AdminResult<usize> {
+    let now = now_ms();
+    let mut stmt = conn.prepare(
+        "SELECT id FROM invite_bundles
+         WHERE state IN ('open', 'issued') AND expires_at <= ?1",
+    )?;
+    let ids = stmt
+        .query_map(params![now], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let mut n = 0;
+    for id in ids {
+        close_bundle(conn, &id, BundleState::Expired)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Close a creator's open bundles and revoke inner invites of unconfirmed bundles.
+pub fn close_creator_bundles(conn: &Connection, creator_id: &str) -> AdminResult<()> {
+    let mut stmt = conn.prepare(
+        "SELECT id, state FROM invite_bundles WHERE creator_id = ?1 AND state IN ('open', 'issued')",
+    )?;
+    let rows = stmt
+        .query_map(params![creator_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (id, state) in rows {
+        if state == "open" {
+            close_bundle(conn, &id, BundleState::Revoked)?;
+        } else {
+            revoke_inner_invites(conn, &id)?;
+        }
+    }
+    Ok(())
+}
+
+struct BundleSecrets {
+    state: String,
+    creator_id: String,
+    app: String,
+    label: String,
+    salt: Option<Vec<u8>>,
+    kdf_m: Option<i64>,
+    kdf_t: Option<i64>,
+    kdf_p: Option<i64>,
+    auth_hash: Option<String>,
+    server_secret: Option<String>,
+    ciphertext: Option<Vec<u8>>,
+    expires_at: i64,
+    attempts: i64,
+    retry_hash: Option<String>,
+    token_hash: Option<String>,
+    personal_vault_id: Option<String>,
+}
+
+fn load_secrets(conn: &Connection, id: &str) -> AdminResult<Option<BundleSecrets>> {
+    Ok(conn
+        .query_row(
+            "SELECT state, creator_id, app, label, salt, kdf_m, kdf_t, kdf_p, auth_hash,
+                    server_secret, ciphertext, expires_at, attempts, retry_hash, token_hash,
+                    personal_vault_id
+             FROM invite_bundles WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(BundleSecrets {
+                    state: r.get(0)?,
+                    creator_id: r.get(1)?,
+                    app: r.get(2)?,
+                    label: r.get(3)?,
+                    salt: r.get(4)?,
+                    kdf_m: r.get(5)?,
+                    kdf_t: r.get(6)?,
+                    kdf_p: r.get(7)?,
+                    auth_hash: r.get(8)?,
+                    server_secret: r.get(9)?,
+                    ciphertext: r.get(10)?,
+                    expires_at: r.get(11)?,
+                    attempts: r.get(12)?,
+                    retry_hash: r.get(13)?,
+                    token_hash: r.get(14)?,
+                    personal_vault_id: r.get(15)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Unauthenticated params lookup. Unknown, closed, or payload-less ids get a fake salt.
+pub fn bundle_params(conn: &mut Connection, key: &[u8; 32], id: &str) -> AdminResult<BundleParams> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    expire_due_bundles(&tx)?;
+    let params = match load_secrets(&tx, id)? {
+        Some(s)
+            if s.state == "open"
+                && s.expires_at > now_ms()
+                && s.salt.is_some()
+                && s.kdf_m.is_some() =>
+        {
+            BundleParams {
+                salt: s.salt.unwrap_or_default(),
+                kdf_m: s.kdf_m.unwrap_or(DEFAULT_KDF_M),
+                kdf_t: s.kdf_t.unwrap_or(DEFAULT_KDF_T),
+                kdf_p: s.kdf_p.unwrap_or(DEFAULT_KDF_P),
+                expires_at: s.expires_at,
+            }
+        }
+        _ => fake_params(key, id),
+    };
+    tx.commit()?;
+    Ok(params)
+}
+
+/// Redeem outcome. Errors that the member may see as "wrong password" keep tries left.
+#[derive(Debug)]
+pub enum RedeemOutcome {
+    Ok {
+        vault_id: String,
+        ciphertext: Vec<u8>,
+        server_secret: Zeroizing<String>,
+        creator_id: String,
+    },
+    WrongPassword {
+        tries_left: i64,
+    },
+    Invalid,
+}
+
+fn invalid_redeem() -> RedeemOutcome {
+    dummy_compare();
+    RedeemOutcome::Invalid
+}
+
+fn creator_is_active(conn: &Connection, creator_id: &str) -> AdminResult<bool> {
+    Ok(get_creator_token(conn, creator_id)?
+        .map(|c| c.is_active())
+        .unwrap_or(false))
+}
+
+fn quota_allows_redeem(conn: &Connection, creator_id: &str, bundle_id: &str) -> AdminResult<bool> {
+    let creator = match get_creator_token(conn, creator_id)? {
+        Some(c) => c,
+        None => return Ok(false),
+    };
+    let Some(max) = creator.max_vaults else {
+        return Ok(true);
+    };
+    let reserved = open_bundle_reservations(conn, creator_id)?;
+    let this_open: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM invite_bundles WHERE id = ?1 AND state = 'open'",
+        params![bundle_id],
+        |r| r.get(0),
+    )?;
+    Ok(creator.vaults_created + reserved - this_open < max)
+}
+
+/// Redeem a bundle in one immediate transaction.
+pub fn redeem_bundle(
+    conn: &mut Connection,
+    id: &str,
+    auth_key: &str,
+    token_hash: &str,
+    retry_hash: &str,
+) -> AdminResult<RedeemOutcome> {
+    if from_hex32(auth_key).is_none()
+        || from_hex32(token_hash).is_none()
+        || from_hex32(retry_hash).is_none()
+    {
+        dummy_compare();
+        return Ok(RedeemOutcome::Invalid);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    expire_due_bundles(&tx)?;
+    let Some(mut secret) = load_secrets(&tx, id)? else {
+        let _ = auth_key_matches(&"00".repeat(32), auth_key);
+        tx.commit()?;
+        return Ok(invalid_redeem());
+    };
+    if secret.expires_at <= now_ms()
+        || matches!(
+            secret.state.as_str(),
+            "confirmed" | "burned" | "revoked" | "expired"
+        )
+    {
+        let _ = auth_key_matches(
+            secret.auth_hash.as_deref().unwrap_or(&"00".repeat(32)),
+            auth_key,
+        );
+        tx.commit()?;
+        return Ok(invalid_redeem());
+    }
+    if !creator_is_active(&tx, &secret.creator_id)? {
+        let _ = auth_key_matches(
+            secret.auth_hash.as_deref().unwrap_or(&"00".repeat(32)),
+            auth_key,
+        );
+        tx.commit()?;
+        return Ok(invalid_redeem());
+    }
+    if secret.state == "issued" {
+        let retry_ok = secret
+            .retry_hash
+            .as_deref()
+            .is_some_and(|h| hashes_eq(h, retry_hash));
+        let token_ok = secret
+            .token_hash
+            .as_deref()
+            .is_some_and(|h| hashes_eq(h, token_hash));
+        if retry_ok && token_ok {
+            let vault_id = secret.personal_vault_id.clone().unwrap_or_default();
+            let ciphertext = secret.ciphertext.clone().unwrap_or_default();
+            let server_secret = Zeroizing::new(secret.server_secret.clone().unwrap_or_default());
+            let creator_id = secret.creator_id.clone();
+            tx.commit()?;
+            if vault_id.is_empty() || ciphertext.is_empty() || server_secret.is_empty() {
+                return Ok(RedeemOutcome::Invalid);
+            }
+            return Ok(RedeemOutcome::Ok {
+                vault_id,
+                ciphertext,
+                server_secret,
+                creator_id,
+            });
+        }
+        tx.commit()?;
+        return Ok(invalid_redeem());
+    }
+    if secret.state != "open" || secret.salt.is_none() || secret.auth_hash.is_none() {
+        let _ = auth_key_matches(&"00".repeat(32), auth_key);
+        tx.commit()?;
+        return Ok(invalid_redeem());
+    }
+
+    tx.execute(
+        "UPDATE invite_bundles SET attempts = attempts + 1 WHERE id = ?1 AND state = 'open'",
+        params![id],
+    )?;
+    secret.attempts += 1;
+    let stored = secret.auth_hash.clone().unwrap_or_default();
+    if !auth_key_matches(&stored, auth_key) {
+        if secret.attempts >= MAX_BUNDLE_ATTEMPTS {
+            close_bundle(&tx, id, BundleState::Burned)?;
+        }
+        tx.commit()?;
+        if secret.attempts >= MAX_BUNDLE_ATTEMPTS {
+            return Ok(RedeemOutcome::Invalid);
+        }
+        return Ok(RedeemOutcome::WrongPassword {
+            tries_left: MAX_BUNDLE_ATTEMPTS - secret.attempts,
+        });
+    }
+    if !quota_allows_redeem(&tx, &secret.creator_id, id)? {
+        tx.commit()?;
+        return Ok(RedeemOutcome::Invalid);
+    }
+    let mut vault_id = uuid_v4();
+    for _ in 0..8 {
+        if !vault_is_wiped(&tx, &vault_id)? && !vault_occupied(&tx, &vault_id)? {
+            break;
+        }
+        vault_id = uuid_v4();
+    }
+    if vault_is_wiped(&tx, &vault_id)? || vault_occupied(&tx, &vault_id)? {
+        return Err(AdminError::VaultExists(vault_id));
+    }
+    insert_owner_token_hash(
+        &tx,
+        &vault_id,
+        &secret.label,
+        &token_hash.to_ascii_lowercase(),
+    )?;
+    tx.execute(
+        "INSERT INTO creator_vaults (vault_id, creator_id, created_at) VALUES (?1, ?2, ?3)",
+        params![vault_id, secret.creator_id, now_ms()],
+    )?;
+    if !secret.app.is_empty() || !secret.label.is_empty() {
+        set_vault_meta(
+            &tx,
+            &vault_id,
+            if secret.app.is_empty() {
+                None
+            } else {
+                Some(secret.app.as_str())
+            },
+            if secret.label.is_empty() {
+                None
+            } else {
+                Some(secret.label.as_str())
+            },
+        )?;
+    }
+    let updated = tx.execute(
+        "UPDATE invite_bundles
+         SET state = 'issued', issued_at = ?2, retry_hash = ?3, token_hash = ?4, personal_vault_id = ?5
+         WHERE id = ?1 AND state = 'open'",
+        params![
+            id,
+            now_ms(),
+            retry_hash.to_ascii_lowercase(),
+            token_hash.to_ascii_lowercase(),
+            vault_id
+        ],
+    )?;
+    if updated != 1 {
+        return Err(AdminError::InviteAlreadyClosed(id.into()));
+    }
+    let ciphertext = secret.ciphertext.clone().unwrap_or_default();
+    let server_secret = Zeroizing::new(secret.server_secret.clone().unwrap_or_default());
+    let creator_id = secret.creator_id.clone();
+    tx.commit()?;
+    Ok(RedeemOutcome::Ok {
+        vault_id,
+        ciphertext,
+        server_secret,
+        creator_id,
+    })
+}
+
+/// Confirm a redeemed bundle and delete ciphertext plus `server_secret`.
+pub fn confirm_bundle(conn: &mut Connection, id: &str, retry_hash: &str) -> AdminResult<bool> {
+    if from_hex32(retry_hash).is_none() {
+        dummy_compare();
+        return Ok(false);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    expire_due_bundles(&tx)?;
+    let Some(secret) = load_secrets(&tx, id)? else {
+        dummy_compare();
+        tx.commit()?;
+        return Ok(false);
+    };
+    if secret.state != "issued" || secret.expires_at <= now_ms() {
+        dummy_compare();
+        tx.commit()?;
+        return Ok(false);
+    }
+    let stored = secret.retry_hash.as_deref().unwrap_or("");
+    if !hashes_eq(stored, retry_hash) {
+        tx.commit()?;
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE invite_bundles
+         SET state = 'confirmed', closed_at = ?2, ciphertext = NULL, server_secret = NULL
+         WHERE id = ?1 AND state = 'issued'",
+        params![id, now_ms()],
+    )?;
+    tx.commit()?;
+    Ok(true)
 }
 
 #[cfg(test)]

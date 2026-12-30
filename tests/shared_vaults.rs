@@ -141,7 +141,7 @@ async fn creator_provisions_vault_members_cannot_create() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("sync.sqlite");
     let url = start_server(&db).await;
-    let admin = open_db(&db).unwrap();
+    let mut admin = open_db(&db).unwrap();
     let creator = store::create_creator_token(&admin, "trusted device", None, None).unwrap();
 
     let (st, created) = create_vault(&url, &creator.token, json!({"label": "Alice laptop"})).await;
@@ -181,7 +181,7 @@ async fn creator_provisions_vault_members_cannot_create() {
     let (st, _) = create_vault(&url, "", json!({})).await;
     assert_eq!(st, 401);
 
-    store::revoke_creator_token(&admin, &creator.info.id).unwrap();
+    store::revoke_creator_token(&mut admin, &creator.info.id).unwrap();
     let (st, _) = create_vault(&url, &creator.token, json!({})).await;
     assert_eq!(st, 401);
 }

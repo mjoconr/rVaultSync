@@ -278,6 +278,42 @@ pub struct RevokeBundleRequest {
     pub id: String,
 }
 
+/// `POST /v1/invite-bundles/params` — salt and KDF for a joining member.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundleParamsRequest {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundleParamsResponse {
+    pub salt: String,
+    pub kdf: BundleKdf,
+    pub expires_at: i64,
+}
+
+/// `POST /v1/invite-bundles/redeem` — prove the password and provision a vault.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemBundleRequest {
+    pub id: String,
+    pub auth_key: String,
+    pub token_hash: String,
+    pub retry_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemBundleResponse {
+    pub vault_id: String,
+    pub ciphertext: String,
+    pub server_secret: String,
+}
+
+/// `POST /v1/invite-bundles/confirm` — finish joining and drop stored secrets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfirmBundleRequest {
+    pub id: String,
+    pub retry_hash: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

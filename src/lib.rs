@@ -41,12 +41,13 @@ pub mod store;
 pub mod tunnel;
 use events::{EventHub, LiveEvent, Subscription, VaultEvent};
 use protocol::{
-    BundleKdf, BundleMeta, CreateBundleRequest, CreateBundleResponse, CreateInviteRequest,
-    CreateInviteResponse, CreateVaultRequest, CreateVaultResponse, Envelope, ErrorResponse,
-    InviteMeta, ListBundlesResponse, ListInvitesResponse, ListTokensResponse, MintMemberRequest,
-    MintMemberResponse, PullResponse, PushRequest, PushResponse, RedeemInviteRequest,
-    RedeemInviteResponse, RevokeBundleRequest, StoredEnvelope, TokenMeta,
-    UploadBundlePayloadRequest, VaultStatusResponse, WipeVaultResponse,
+    BundleKdf, BundleMeta, BundleParamsRequest, BundleParamsResponse, ConfirmBundleRequest,
+    CreateBundleRequest, CreateBundleResponse, CreateInviteRequest, CreateInviteResponse,
+    CreateVaultRequest, CreateVaultResponse, Envelope, ErrorResponse, InviteMeta,
+    ListBundlesResponse, ListInvitesResponse, ListTokensResponse, MintMemberRequest,
+    MintMemberResponse, PullResponse, PushRequest, PushResponse, RedeemBundleRequest,
+    RedeemBundleResponse, RedeemInviteRequest, RedeemInviteResponse, RevokeBundleRequest,
+    StoredEnvelope, TokenMeta, UploadBundlePayloadRequest, VaultStatusResponse, WipeVaultResponse,
 };
 use store::VaultAccess;
 pub use store::{valid_id, TokenRole};
@@ -199,6 +200,8 @@ pub struct AppState {
     events: Arc<EventHub>,
     tunnel: Arc<TunnelRuntime>,
     shutdown: watch::Sender<bool>,
+    hmac_key: zeroize::Zeroizing<[u8; 32]>,
+    redeem_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -312,6 +315,17 @@ pub fn state_with_tunnel(
     limits: Limits,
     tunnel: Arc<TunnelRuntime>,
 ) -> SharedState {
+    state_with_hmac_key(conn, auth, limits, tunnel, bundle::ephemeral_hmac_key())
+}
+
+/// Server state that uses a persisted HMAC key for invite-bundle params.
+pub fn state_with_hmac_key(
+    conn: Connection,
+    auth: AuthConfig,
+    limits: Limits,
+    tunnel: Arc<TunnelRuntime>,
+    hmac_key: zeroize::Zeroizing<[u8; 32]>,
+) -> SharedState {
     let (shutdown, _) = watch::channel(false);
     Arc::new(AppState {
         db: Mutex::new(conn),
@@ -320,6 +334,8 @@ pub fn state_with_tunnel(
         events: Arc::new(EventHub::default()),
         tunnel,
         shutdown,
+        hmac_key,
+        redeem_slots: Arc::new(tokio::sync::Semaphore::new(bundle::MAX_CONCURRENT_REDEEMS)),
     })
 }
 
@@ -398,6 +414,18 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/v1/invite-bundles/revoke",
             post(revoke_invite_bundle).layer(DefaultBodyLimit::max(ADMIN_BODY)),
+        )
+        .route(
+            "/v1/invite-bundles/params",
+            post(invite_bundle_params).layer(DefaultBodyLimit::max(ADMIN_BODY)),
+        )
+        .route(
+            "/v1/invite-bundles/redeem",
+            post(redeem_invite_bundle).layer(DefaultBodyLimit::max(ADMIN_BODY)),
+        )
+        .route(
+            "/v1/invite-bundles/confirm",
+            post(confirm_invite_bundle).layer(DefaultBodyLimit::max(ADMIN_BODY)),
         )
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
@@ -1612,6 +1640,7 @@ async fn list_invite_bundles(
     let st = Arc::clone(&state);
     run_blocking(move || {
         let conn = st.db.lock().map_err(internal)?;
+        bundle::expire_due_bundles(&conn).map_err(bundle_error)?;
         let bundles = bundle::list_bundles(&conn, &creator.id)
             .map_err(bundle_error)?
             .into_iter()
@@ -1635,6 +1664,103 @@ async fn revoke_invite_bundle(
         let info = bundle::revoke_bundle(&mut conn, &creator.id, &req.id).map_err(bundle_error)?;
         tracing::info!(bundle = %info.id, creator = %info.creator_id, "invite bundle revoked");
         Ok(Json(bundle_meta(info)))
+    })
+    .await
+}
+
+fn invalid_invite() -> ApiError {
+    ApiError::new(StatusCode::UNAUTHORIZED, "invalid invite")
+}
+
+/// `POST /v1/invite-bundles/params` — salt and KDF; fake values for unknown ids.
+async fn invite_bundle_params(
+    State(state): State<SharedState>,
+    Json(req): Json<BundleParamsRequest>,
+) -> Result<Json<BundleParamsResponse>, ApiError> {
+    let st = Arc::clone(&state);
+    run_blocking(move || {
+        let mut conn = st.db.lock().map_err(internal)?;
+        let params = bundle::bundle_params(&mut conn, &st.hmac_key, &req.id).map_err(internal)?;
+        tracing::info!(bundle = %req.id, "invite bundle params");
+        Ok(Json(BundleParamsResponse {
+            salt: base64::engine::general_purpose::STANDARD.encode(&params.salt),
+            kdf: BundleKdf {
+                alg: "argon2id".into(),
+                m: params.kdf_m,
+                t: params.kdf_t,
+                p: params.kdf_p,
+            },
+            expires_at: params.expires_at,
+        }))
+    })
+    .await
+}
+
+/// `POST /v1/invite-bundles/redeem` — one-time proof, personal vault, payload.
+async fn redeem_invite_bundle(
+    State(state): State<SharedState>,
+    Json(req): Json<RedeemBundleRequest>,
+) -> Result<Json<RedeemBundleResponse>, ApiError> {
+    let permit = Arc::clone(&state.redeem_slots)
+        .try_acquire_owned()
+        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy"))?;
+    let st = Arc::clone(&state);
+    let auth_key = zeroize::Zeroizing::new(req.auth_key);
+    let token_hash = req.token_hash;
+    let retry_hash = zeroize::Zeroizing::new(req.retry_hash);
+    let id = req.id;
+    let result = run_blocking(move || {
+        let _permit = permit;
+        let mut conn = st.db.lock().map_err(internal)?;
+        match bundle::redeem_bundle(&mut conn, &id, &auth_key, &token_hash, &retry_hash)
+            .map_err(internal)?
+        {
+            bundle::RedeemOutcome::Ok {
+                vault_id,
+                ciphertext,
+                server_secret,
+                creator_id,
+            } => {
+                tracing::info!(bundle = %id, creator = %creator_id, "invite bundle redeemed");
+                Ok(RedeemBundleResponse {
+                    vault_id,
+                    ciphertext: base64::engine::general_purpose::STANDARD.encode(ciphertext),
+                    server_secret: server_secret.to_string(),
+                })
+            }
+            bundle::RedeemOutcome::WrongPassword { tries_left } => {
+                tracing::info!(bundle = %id, "invite bundle proof rejected");
+                let mut err = ApiError::new(StatusCode::UNAUTHORIZED, "wrong password");
+                err.message = Some(format!("{tries_left} tries left"));
+                Err(err)
+            }
+            bundle::RedeemOutcome::Invalid => {
+                tracing::info!(bundle = %id, "invite bundle redeem rejected");
+                Err(invalid_invite())
+            }
+        }
+    })
+    .await?;
+    Ok(Json(result))
+}
+
+/// `POST /v1/invite-bundles/confirm` — drop ciphertext after the member finishes.
+async fn confirm_invite_bundle(
+    State(state): State<SharedState>,
+    Json(req): Json<ConfirmBundleRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let st = Arc::clone(&state);
+    let retry_hash = zeroize::Zeroizing::new(req.retry_hash);
+    let id = req.id;
+    run_blocking(move || {
+        let mut conn = st.db.lock().map_err(internal)?;
+        if bundle::confirm_bundle(&mut conn, &id, &retry_hash).map_err(internal)? {
+            tracing::info!(bundle = %id, "invite bundle confirmed");
+            Ok(Json(serde_json::json!({"status": "confirmed"})))
+        } else {
+            tracing::info!(bundle = %id, "invite bundle confirm rejected");
+            Err(invalid_invite())
+        }
     })
     .await
 }

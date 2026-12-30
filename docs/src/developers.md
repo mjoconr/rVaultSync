@@ -40,6 +40,9 @@ Vault sync paths need `Authorization: Bearer <token>` for that vault.
 | `PUT /v1/invite-bundles/payload` | creator token | Upload the bundle ciphertext once |
 | `GET /v1/invite-bundles` | creator token | List that creator's bundles |
 | `POST /v1/invite-bundles/revoke` | creator token | Close a bundle |
+| `POST /v1/invite-bundles/params` | anyone | Salt and KDF for a bundle id |
+| `POST /v1/invite-bundles/redeem` | anyone | Prove the password and make a personal vault |
+| `POST /v1/invite-bundles/confirm` | anyone | Finish joining and drop stored secrets |
 
 A missing token gets **401**. A cancelled token gets **403** `token_revoked`. A wiped vault gets **410** `vault_wiped` only for a caller that still holds a token from that vault.
 
@@ -102,6 +105,52 @@ Authorization: Bearer <creator-token>
 ```
 
 Revoking closes the bundle, deletes stored secrets, and revokes unredeemed inner member invites.
+
+Params (no login). Unknown or closed ids get a fake salt of the same shape:
+
+```http
+POST /v1/invite-bundles/params
+```
+
+```json
+{"id":"0123456789abcdef0123456789abcdef"}
+```
+
+```json
+{"salt":"CQkJCQkJCQkJCQkJCQkJCQ==","kdf":{"alg":"argon2id","m":65536,"t":3,"p":1},"expires_at":1798800000000}
+```
+
+Redeem (no login). `auth_key` is 32 bytes as 64 hex characters. `token_hash` is `SHA-256(T_p)` and `retry_hash` is `SHA-256(R)`, each 64 hex characters:
+
+```http
+POST /v1/invite-bundles/redeem
+```
+
+```json
+{"id":"0123456789abcdef0123456789abcdef","auth_key":"1111111111111111111111111111111111111111111111111111111111111111","token_hash":"2222222222222222222222222222222222222222222222222222222222222222","retry_hash":"3333333333333333333333333333333333333333333333333333333333333333"}
+```
+
+```json
+{"vault_id":"3f2b6c1e-0000-4000-8000-0000000000bb","ciphertext":"ZGVtby1jaXBoZXJ0ZXh0","server_secret":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+```
+
+A wrong password returns **401** `wrong password` with `message` such as `4 tries left`. After 5 failures the bundle is burned. Unknown, expired, revoked, closed, or mismatched retries return **401** `invalid invite`. A retry with the same `retry_hash` and `token_hash` returns the same vault.
+
+Confirm (no login):
+
+```http
+POST /v1/invite-bundles/confirm
+```
+
+```json
+{"id":"0123456789abcdef0123456789abcdef","retry_hash":"3333333333333333333333333333333333333333333333333333333333333333"}
+```
+
+```json
+{"status":"confirmed"}
+```
+
+A mismatch returns **401** `invalid invite`. Confirming deletes the ciphertext and `server_secret`.
 
 Build and test:
 

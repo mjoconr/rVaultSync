@@ -187,7 +187,7 @@ pub fn token(conn: &mut Connection, cmd: TokenCmd) -> Result<(), String> {
     }
 }
 
-pub fn creator_token(conn: &rusqlite::Connection, cmd: CreatorTokenCmd) -> Result<(), String> {
+pub fn creator_token(conn: &mut rusqlite::Connection, cmd: CreatorTokenCmd) -> Result<(), String> {
     match cmd {
         CreatorTokenCmd::List => {
             let toks = store::list_creator_tokens(conn).map_err(|e| e.to_string())?;

@@ -446,7 +446,7 @@ pub(crate) fn random_hex32() -> Zeroizing<String> {
     Zeroizing::new(to_hex(raw.as_ref()))
 }
 
-fn random_id() -> String {
+pub(crate) fn random_id() -> String {
     let mut id_raw = [0u8; 8];
     sys_rng().fill_bytes(&mut id_raw);
     to_hex(&id_raw)
@@ -909,7 +909,7 @@ pub(crate) fn vault_wiped_at(conn: &Connection, vault_id: &str) -> rusqlite::Res
     .optional()
 }
 
-fn vault_is_wiped(conn: &Connection, vault_id: &str) -> AdminResult<bool> {
+pub(crate) fn vault_is_wiped(conn: &Connection, vault_id: &str) -> AdminResult<bool> {
     Ok(vault_wiped_at(conn, vault_id)?.is_some())
 }
 
@@ -999,7 +999,7 @@ pub(crate) fn any_vault_token_matches(
     Ok(found)
 }
 
-fn vault_occupied(conn: &Connection, vault_id: &str) -> AdminResult<bool> {
+pub(crate) fn vault_occupied(conn: &Connection, vault_id: &str) -> AdminResult<bool> {
     let n: i64 = conn.query_row(
         "SELECT
              (SELECT COUNT(*) FROM envelopes WHERE vault_id = ?1) +
@@ -1112,17 +1112,44 @@ pub fn list_creator_tokens(conn: &Connection) -> AdminResult<Vec<CreatorTokenInf
     Ok(rows)
 }
 
-pub fn revoke_creator_token(conn: &Connection, id: &str) -> AdminResult<CreatorTokenInfo> {
+pub fn revoke_creator_token(conn: &mut Connection, id: &str) -> AdminResult<CreatorTokenInfo> {
     let info =
         get_creator_token(conn, id)?.ok_or_else(|| AdminError::CreatorTokenNotFound(id.into()))?;
     if info.revoked_at.is_some() {
         return Err(AdminError::CreatorTokenAlreadyRevoked(info.id));
     }
-    conn.execute(
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
         "UPDATE creator_tokens SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
         params![id, now_ms()],
     )?;
+    crate::bundle::close_creator_bundles(&tx, id)?;
+    tx.commit()?;
     Ok(get_creator_token(conn, id)?.unwrap_or(info))
+}
+
+/// Insert an owner token whose SHA-256 digest is already known. Used when a
+/// member device generated the token and sent only the hash.
+pub(crate) fn insert_owner_token_hash(
+    conn: &Connection,
+    vault_id: &str,
+    label: &str,
+    token_hash_hex: &str,
+) -> AdminResult<String> {
+    check_vault(vault_id)?;
+    refuse_if_wiped(conn, vault_id)?;
+    if from_hex32(token_hash_hex).is_none() {
+        return Err(AdminError::InvalidMeta(
+            "token hash must be 64 hex characters".into(),
+        ));
+    }
+    let id = random_id();
+    conn.execute(
+        "INSERT INTO vault_tokens (id, vault_id, label, token_hash, created_at, role)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'owner')",
+        params![id, vault_id, clean_label(label)?, token_hash_hex, now_ms()],
+    )?;
+    Ok(id)
 }
 
 /// Match a presented Bearer token against active, unexpired creator tokens.
@@ -1780,10 +1807,10 @@ mod tests {
             Err(AdminError::VaultExists(_))
         ));
 
-        revoke_creator_token(&conn, &creator.info.id).unwrap();
+        revoke_creator_token(&mut conn, &creator.info.id).unwrap();
         assert!(creator_token_auth(&conn, &d).unwrap().is_none());
         assert!(matches!(
-            revoke_creator_token(&conn, &creator.info.id),
+            revoke_creator_token(&mut conn, &creator.info.id),
             Err(AdminError::CreatorTokenAlreadyRevoked(_))
         ));
     }

@@ -30,8 +30,8 @@ use rvault_sync_server::tunnel::{
     TunnelRuntime,
 };
 use rvault_sync_server::{
-    close_shared_db, open_db, open_existing_db, serve_proxy, serve_with_shutdown,
-    state_with_tunnel, store, AuthConfig, Limits,
+    close_shared_db, open_db, open_existing_db, serve_proxy, serve_with_shutdown, store,
+    AuthConfig, Limits,
 };
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
@@ -443,7 +443,7 @@ fn main() -> ExitCode {
         }
         Some(Cmd::CreatorToken(c)) => {
             let db = admin_db(cli.db);
-            open_existing_db(&db).and_then(|conn| cli::creator_token(&conn, c))
+            open_existing_db(&db).and_then(|mut conn| cli::creator_token(&mut conn, c))
         }
         Some(Cmd::Bundle(c)) => {
             let db = admin_db(cli.db);
@@ -864,7 +864,14 @@ fn run_serve(db: Option<PathBuf>, args: ServeArgs) -> Result<(), String> {
             args.max_body_mib,
         );
         let runtime = std::sync::Arc::new(TunnelRuntime::default());
-        let state = state_with_tunnel(conn, auth, limits, runtime.clone());
+        let hmac_key = rvault_sync_server::bundle::load_or_create_hmac_key(&db)?;
+        let state = rvault_sync_server::state_with_hmac_key(
+            conn,
+            auth,
+            limits,
+            runtime.clone(),
+            hmac_key,
+        );
         let close_state = state.clone();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let shutdown_tx_signal = shutdown_tx.clone();
