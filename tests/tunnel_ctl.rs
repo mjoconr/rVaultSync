@@ -93,3 +93,158 @@ fn current_euid() -> u32 {
     }
     unsafe { geteuid() }
 }
+
+fn write_demo_identity(dir: &std::path::Path) {
+    let profile = dir.join("rvault-sync");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(dir.join("route"), "sync\n").unwrap();
+    fs::write(dir.join("public-url"), "https://sync.abcd.example.com\n").unwrap();
+    fs::write(
+        profile.join("tunnel.json"),
+        r#"{"id":"abcd","hostname":"abcd.example.com"}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn tunnel_status_never_on_is_calm_and_exits_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sync.sqlite");
+    let env = dir.path().join("sync.env");
+    let identity = dir.path().join("opentunnel");
+    fs::write(&env, "RVAULT_SYNC_TUNNEL=0\n").unwrap();
+
+    let (code, out, err) = run(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--tunnel-dir",
+        identity.to_str().unwrap(),
+        "tunnel",
+        "status",
+        "--env-file",
+        env.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("The tunnel is off. It has never been turned on on this server."),
+        "{out}{err}"
+    );
+    assert!(
+        out.contains("sudo rvault-sync-server tunnel on"),
+        "{out}{err}"
+    );
+    assert!(!err.contains("error:"), "{err}");
+    assert!(!out.contains("no tunnel identity"), "{out}");
+}
+
+#[test]
+fn tunnel_status_reports_off_with_saved_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sync.sqlite");
+    let env = dir.path().join("sync.env");
+    let identity = dir.path().join("opentunnel");
+    fs::write(&env, "RVAULT_SYNC_TUNNEL=0\n").unwrap();
+    write_demo_identity(&identity);
+
+    let (code, out, err) = run(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--tunnel-dir",
+        identity.to_str().unwrap(),
+        "tunnel",
+        "status",
+        "--env-file",
+        env.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.trim(),
+        "The tunnel is off (saved address: https://sync.abcd.example.com)"
+    );
+}
+
+#[test]
+fn tunnel_status_on_prints_url_and_json_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sync.sqlite");
+    let env = dir.path().join("sync.env");
+    let identity = dir.path().join("opentunnel");
+    fs::write(&env, "RVAULT_SYNC_TUNNEL=1\n").unwrap();
+    write_demo_identity(&identity);
+
+    let (code, out, err) = run(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--tunnel-dir",
+        identity.to_str().unwrap(),
+        "tunnel",
+        "status",
+        "--env-file",
+        env.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("https://sync.abcd.example.com\n"),
+        "{out}{err}"
+    );
+    assert!(err.contains("The tunnel is on."), "{err}");
+
+    let (code, out, err) = run(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--tunnel-dir",
+        identity.to_str().unwrap(),
+        "tunnel",
+        "status",
+        "--env-file",
+        env.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["state"], "on");
+    assert_eq!(v["enabled"], true);
+    assert_eq!(v["url"], "https://sync.abcd.example.com");
+
+    fs::write(&env, "RVAULT_SYNC_TUNNEL=0\n").unwrap();
+    let (code, out, err) = run(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--tunnel-dir",
+        identity.to_str().unwrap(),
+        "tunnel",
+        "status",
+        "--env-file",
+        env.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["state"], "off");
+    assert_eq!(v["enabled"], false);
+    assert_eq!(v["url"], "https://sync.abcd.example.com");
+}
+
+#[test]
+fn tunnel_status_json_never_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sync.sqlite");
+    let env = dir.path().join("sync.env");
+    fs::write(&env, "").unwrap();
+    let (code, out, err) = run(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--tunnel-dir",
+        dir.path().join("opentunnel").to_str().unwrap(),
+        "tunnel",
+        "status",
+        "--env-file",
+        env.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["state"], "never");
+    assert_eq!(v["enabled"], false);
+    assert!(v["url"].is_null());
+}

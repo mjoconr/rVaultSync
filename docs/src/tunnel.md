@@ -38,6 +38,7 @@ https://sync.abcd.example.com
 
 - The command asks for sudo: run it with `sudo`.
 - The address is not ready yet: wait a minute, then run `tunnel status`.
+- `tunnel status` says the tunnel has never been turned on: run `sudo rvault-sync-server tunnel on`.
 - Relay down: the server keeps working on the machine and retries.
 - Apps offline: paste the tunnel `https://` URL, not a local address.
 
@@ -71,7 +72,15 @@ The tunnel uses OpenTunnel. The helper is inside the same program. TLS ends on y
 
 A random route name is saved so the URL stays the same after a restart. `--tunnel-route` sets a fixed name. `@` uses the tunnel host name itself.
 
-Once the identity exists, `/health` also shows `tunnel_url` and `tunnel_connected`. `tunnel status` prints the public URL and never the private key.
+Once the identity exists, `/health` also shows `tunnel_url` and `tunnel_connected`. `tunnel status` never prints the private key.
+
+`tunnel status` reads `RVAULT_SYNC_TUNNEL` in the settings file:
+
+- Never turned on: `The tunnel is off. It has never been turned on on this server. Turn it on with: sudo rvault-sync-server tunnel on`
+- Off, with a saved identity: `The tunnel is off (saved address: https://sync.abcd.example.com)`
+- On: the public `https://` address
+
+`--json` prints `state` (`never`, `off`, or `on`), `enabled`, and the saved URL when there is one.
 
 The host name appears in public certificate logs. Knowing the URL is not enough: vault tokens are still required.
 

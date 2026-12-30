@@ -35,7 +35,7 @@ The health check answers, and vaults stay in the database.
 ## If it goes wrong
 
 - Backup file missing: check the path and free disk space.
-- Health fails after upgrade: put the old program back and restart.
+- Health fails after upgrade: put the old program back and restart. A restart now finishes in a few seconds even if an app still has a live update stream open.
 - Tunnel URL changed: restore the `opentunnel` folder with the database.
 
 <details>
@@ -50,6 +50,8 @@ On Linux, `deploy/update.sh` can check the latest release, verify the download, 
 On a Mac, use `rvault-sync update`.
 
 Tokens and vaults stay in the database across upgrades.
+
+A stop or restart closes live `/events` streams first, then waits a few seconds for in-flight sync requests. systemd `TimeoutStopSec` and launchd `ExitTimeOut` are 15 seconds, so a restart no longer sits on the old 90-second stop timeout.
 
 If you are coming from `rcontact-sync-server`, see [Move from the old sync server](upgrading.md).
 

@@ -33,6 +33,8 @@ EnvironmentFile=-/etc/rvault-sync/sync.env
 ExecStart=/usr/local/bin/rvault-sync-server serve
 Restart=on-failure
 RestartSec=3
+# Live /events streams end on SIGTERM; remaining requests have a few seconds.
+TimeoutStopSec=15
 
 # --- Hardening -----------------------------------------------------------
 # UMask 0077 + the server's own chmod keep sync.sqlite (and -wal/-shm) at 0600.

@@ -30,8 +30,8 @@ use rvault_sync_server::tunnel::{
     TunnelRuntime,
 };
 use rvault_sync_server::{
-    open_db, open_existing_db, serve_proxy, serve_with_shutdown, state_with_tunnel, store,
-    AuthConfig, Limits,
+    close_shared_db, open_db, open_existing_db, serve_proxy, serve_with_shutdown,
+    state_with_tunnel, store, AuthConfig, Limits,
 };
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
@@ -176,9 +176,9 @@ enum Cmd {
 
 #[derive(Subcommand, Debug)]
 enum TunnelCmd {
-    /// Print the public tunnel URL saved under the data directory.
+    /// Print whether the tunnel is on, and the saved public URL if there is one.
     #[command(after_help = "Example:\n  sudo -u rvault-sync rvault-sync-server tunnel status")]
-    Status,
+    Status(TunnelStatusArgs),
     /// Turn the tunnel on, restart the service, and print the public https address.
     #[command(after_help = "Example:\n  sudo rvault-sync-server tunnel on")]
     On(TunnelToggleArgs),
@@ -195,6 +195,16 @@ struct TunnelToggleArgs {
     /// Only change the settings file; do not restart the service.
     #[arg(long)]
     no_restart: bool,
+}
+
+#[derive(Args, Debug)]
+struct TunnelStatusArgs {
+    /// Settings file to read. Default: the service settings file for this install.
+    #[arg(long)]
+    env_file: Option<PathBuf>,
+    /// Print one JSON object (state, enabled, url, hostname, route) on stdout.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -427,7 +437,12 @@ fn main() -> ExitCode {
         Some(Cmd::Tunnel(cmd)) => {
             let db = admin_db(cli.db.clone());
             match cmd {
-                TunnelCmd::Status => tunnel_status(&db, cli.serve.tunnel_dir.as_deref()),
+                TunnelCmd::Status(args) => tunnel_status(
+                    &db,
+                    cli.serve.tunnel_dir.as_deref(),
+                    args.env_file.as_deref(),
+                    args.json,
+                ),
                 TunnelCmd::On(args) => tunnel_set(
                     true,
                     args,
@@ -516,20 +531,75 @@ fn tunnel_config(db: &Path, args: &ServeArgs) -> Result<TunnelConfig, String> {
     })
 }
 
-fn tunnel_status(db: &Path, tunnel_dir: Option<&Path>) -> Result<(), String> {
-    let dir = identity_dir(db, tunnel_dir, None);
-    print_tunnel_status(&dir)
+fn tunnel_status(
+    db: &Path,
+    tunnel_dir: Option<&Path>,
+    env_file: Option<&Path>,
+    json: bool,
+) -> Result<(), String> {
+    let env_path = env_file
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_env_file);
+    let dir = identity_dir(db, tunnel_dir, Some(&env_path));
+    print_tunnel_status(&dir, tunnel_enabled_for_status(&env_path), json)
 }
 
-fn print_tunnel_status(dir: &Path) -> Result<(), String> {
-    match load_public_identity(dir)? {
-        Some(id) => {
+fn tunnel_enabled_for_status(env_path: &Path) -> bool {
+    if env_path.is_file() {
+        if let Ok(contents) = read_env_file(env_path) {
+            return tunnel_enabled_in(&contents);
+        }
+    }
+    std::env::var(TUNNEL_KEY)
+        .ok()
+        .as_deref()
+        .and_then(|v| parse_bool(v).ok())
+        .unwrap_or(false)
+}
+
+fn print_tunnel_status(dir: &Path, enabled: bool, json: bool) -> Result<(), String> {
+    let identity = load_public_identity(dir)?;
+    let state = match (enabled, identity.is_some()) {
+        (false, false) => "never",
+        (false, true) => "off",
+        (true, _) => "on",
+    };
+    if json {
+        let body = serde_json::json!({
+            "state": state,
+            "enabled": enabled,
+            "url": identity.as_ref().map(|id| id.url.as_str()),
+            "hostname": identity.as_ref().map(|id| id.hostname.as_str()).filter(|s| !s.is_empty()),
+            "route": identity.as_ref().map(|id| id.route.as_str()).filter(|s| !s.is_empty()),
+        });
+        println!("{body}");
+        return Ok(());
+    }
+    match (enabled, identity) {
+        (false, None) => {
+            println!(
+                "The tunnel is off. It has never been turned on on this server. \
+                 Turn it on with: sudo rvault-sync-server tunnel on"
+            );
+            Ok(())
+        }
+        (false, Some(id)) => {
+            println!("The tunnel is off (saved address: {})", id.url);
+            Ok(())
+        }
+        (true, None) => {
+            println!("The tunnel is on, but the public address is not ready yet.");
+            println!("Run `rvault-sync-server tunnel status` in a minute.");
+            Ok(())
+        }
+        (true, Some(id)) => {
             println!("{}", id.url);
             eprintln!("hostname  {}", id.hostname);
             if !id.route.is_empty() {
                 eprintln!("route     {}", id.route);
             }
             eprintln!("identity  {}", dir.display());
+            eprintln!("The tunnel is on.");
             eprintln!(
                 "The route name is not authentication. Anyone with the URL can reach the \
                  server; vault tokens are still required. The hostname appears in public \
@@ -537,10 +607,6 @@ fn print_tunnel_status(dir: &Path) -> Result<(), String> {
             );
             Ok(())
         }
-        None => Err(format!(
-            "no tunnel identity in {} — start the server once with --tunnel",
-            dir.display()
-        )),
     }
 }
 
@@ -722,7 +788,7 @@ fn tunnel_set(
     if enable {
         eprintln!("The tunnel is on. Waiting for the public address…");
         if wait_for_tunnel_url(&dir) {
-            print_tunnel_status(&dir)?;
+            print_tunnel_status(&dir, true, false)?;
             eprintln!("Put this https address in the apps.");
             Ok(())
         } else {
@@ -784,6 +850,7 @@ fn run_serve(db: Option<PathBuf>, args: ServeArgs) -> Result<(), String> {
         );
         let runtime = std::sync::Arc::new(TunnelRuntime::default());
         let state = state_with_tunnel(conn, auth, limits, runtime.clone());
+        let close_state = state.clone();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let shutdown_tx_signal = shutdown_tx.clone();
         tokio::spawn(async move {
@@ -839,6 +906,7 @@ fn run_serve(db: Option<PathBuf>, args: ServeArgs) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        close_shared_db(close_state).await;
         Ok(())
     })
 }
@@ -889,7 +957,18 @@ mod tests {
         let c = Cli::try_parse_from(["x", "vault", "set-meta", "v1", "--app", "rContact"]).unwrap();
         assert!(matches!(c.cmd, Some(Cmd::Vault(VaultCmd::Tag { .. }))));
         let c = Cli::try_parse_from(["x", "tunnel", "status"]).unwrap();
-        assert!(matches!(c.cmd, Some(Cmd::Tunnel(TunnelCmd::Status))));
+        assert!(matches!(
+            c.cmd,
+            Some(Cmd::Tunnel(TunnelCmd::Status(TunnelStatusArgs {
+                json: false,
+                ..
+            })))
+        ));
+        let c = Cli::try_parse_from(["x", "tunnel", "status", "--json"]).unwrap();
+        match c.cmd {
+            Some(Cmd::Tunnel(TunnelCmd::Status(args))) => assert!(args.json),
+            other => panic!("unexpected {other:?}"),
+        }
         let c = Cli::try_parse_from([
             "x",
             "tunnel",

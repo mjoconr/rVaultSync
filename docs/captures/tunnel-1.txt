@@ -4,5 +4,6 @@ https://sync.abcd.example.com
 hostname  abcd.example.com
 route     sync
 identity  demo-run/opentunnel
+The tunnel is on.
 The route name is not authentication. Anyone with the URL can reach the server; vault tokens are still required. The hostname appears in public certificate-transparency logs.
 Put this https address in the apps.

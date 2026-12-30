@@ -49,7 +49,7 @@ Lost token: tokens are shown once. Use `token create` or `token rotate`, then up
 
 Upload too large: raise the size limits and the HTTPS body limit, then restart.
 
-Tunnel has no URL: run `sudo rvault-sync-server tunnel on`, then `tunnel status` if the address is not ready yet.
+Tunnel has no URL: run `sudo rvault-sync-server tunnel on`, then `tunnel status` if the address is not ready yet. If `tunnel status` says the tunnel has never been turned on, that is normal on a new server.
 
 Invite create asks for a URL: set `RVAULT_SYNC_PUBLIC_URL` to `https://sync.example.com` or your real public address.
 

@@ -675,11 +675,19 @@ def main() -> None:
                 "--no-restart",
             ]
         )
+        status_args = db_args + [
+            "--tunnel-dir",
+            str(identity),
+            "tunnel",
+            "status",
+            "--env-file",
+            str(demo_env),
+        ]
         shot_cli(
             "tunnel-1",
             "sudo rvault-sync-server tunnel on",
             "The tunnel is on. Waiting for the public address…\n"
-            + run_cli(db_args + ["tunnel", "status"])
+            + run_cli(status_args)
             + "Put this https address in the apps.\n",
             "https://sync.abcd.example.com",
             "linux",
@@ -687,7 +695,7 @@ def main() -> None:
         shot_cli(
             "tunnel-done",
             "sudo -u rvault-sync rvault-sync-server tunnel status",
-            run_cli(db_args + ["tunnel", "status"]),
+            run_cli(status_args),
             "https://sync.abcd.example.com",
             "linux",
         )

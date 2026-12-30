@@ -261,6 +261,8 @@ write_plist() {
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ExitTimeOut</key>
+  <integer>15</integer>
   <key>ThrottleInterval</key>
   <integer>5</integer>
   <key>ProcessType</key>

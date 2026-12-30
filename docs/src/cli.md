@@ -79,6 +79,6 @@ New tokens are **owner** tokens unless you pass `--role member`. Owner tokens ca
 
 App labels and notes stay on the server. They are never sent to the apps.
 
-To turn the reverse tunnel on or off: `sudo rvault-sync-server tunnel on` and `sudo rvault-sync-server tunnel off`. `tunnel status` prints the saved public URL. See [Turn on the tunnel](tunnel.md).
+To turn the reverse tunnel on or off: `sudo rvault-sync-server tunnel on` and `sudo rvault-sync-server tunnel off`. `tunnel status` says whether the tunnel is on in the settings file, and prints the saved public URL when there is one. See [Turn on the tunnel](tunnel.md).
 
 </details>

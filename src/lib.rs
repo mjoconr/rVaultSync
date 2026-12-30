@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::tunnel::TunnelRuntime;
 
@@ -28,6 +29,7 @@ use futures_util::stream::{self, Stream};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 pub mod events;
 pub mod invite;
@@ -50,6 +52,12 @@ pub use store::{valid_id, TokenRole};
 /// or `vault wipe` (which cannot reach this process's event hub) still
 /// disconnects the affected client promptly.
 const SSE_AUTH_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// After SIGTERM/SIGINT, live `/events` streams end at once and in-flight
+/// requests have this long to finish. Remaining connections are then dropped
+/// so systemd / launchd can restart the service without waiting out a long
+/// stop timeout.
+pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Max JSON body for provisioning / membership endpoints (not vault push).
 const ADMIN_BODY: usize = 16 * 1024;
@@ -187,6 +195,24 @@ pub struct AppState {
     limits: Limits,
     events: Arc<EventHub>,
     tunnel: Arc<TunnelRuntime>,
+    shutdown: watch::Sender<bool>,
+}
+
+impl AppState {
+    /// Ask every live `/events` stream to end so graceful shutdown can finish.
+    pub fn begin_shutdown(&self) {
+        let _ = self.shutdown.send(true);
+    }
+
+    /// True after [`Self::begin_shutdown`].
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+
+    /// Watch that becomes `true` when the server starts shutting down.
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
 }
 
 pub type SharedState = Arc<AppState>;
@@ -283,13 +309,40 @@ pub fn state_with_tunnel(
     limits: Limits,
     tunnel: Arc<TunnelRuntime>,
 ) -> SharedState {
+    let (shutdown, _) = watch::channel(false);
     Arc::new(AppState {
         db: Mutex::new(conn),
         auth,
         limits,
         events: Arc::new(EventHub::default()),
         tunnel,
+        shutdown,
     })
+}
+
+/// Close the SQLite connection once every request handler has released it.
+///
+/// Dropping the last [`SharedState`] also closes the database; this waits
+/// briefly for in-flight work, then closes explicitly so WAL files are
+/// checkpointed before the process exits.
+pub async fn close_shared_db(mut state: SharedState) {
+    for _ in 0..50 {
+        match Arc::try_unwrap(state) {
+            Ok(app) => {
+                let conn = app.db.into_inner().unwrap_or_else(|e| e.into_inner());
+                if let Err((_, e)) = conn.close() {
+                    tracing::warn!("closing database: {e}");
+                }
+                return;
+            }
+            Err(shared) => {
+                state = shared;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+    tracing::warn!("database still in use after shutdown; closing on drop");
+    drop(state);
 }
 
 pub fn router(state: SharedState) -> Router {
@@ -339,17 +392,29 @@ pub async fn serve(listener: tokio::net::TcpListener, state: SharedState) -> std
 }
 
 /// Serve until `shutdown` completes, then finish in-flight requests.
+///
+/// Live `/events` streams end as soon as shutdown starts. Remaining
+/// connections have [`SHUTDOWN_DEADLINE`] to finish; after that they are
+/// dropped so a stop cannot hang on a client that never disconnects.
 pub async fn serve_with_shutdown(
     listener: tokio::net::TcpListener,
     state: SharedState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown)
-    .await
+    let notify = Arc::clone(&state);
+    let router_state = Arc::clone(&state);
+    let serve = async move {
+        axum::serve(
+            listener,
+            router(router_state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            notify.begin_shutdown();
+        })
+        .await
+    };
+    finish_serve(state, serve).await
 }
 
 /// Serve the tunnel listener. Every connection must present a PROXY header
@@ -363,9 +428,54 @@ pub async fn serve_proxy(
 ) -> std::io::Result<()> {
     // ConnectInfo is omitted: handlers never trust the peer address, and a
     // custom PROXY listener cannot use axum's TcpListener ConnectInfo impl.
-    axum::serve(ProxyListener::new(listener), router(state))
-        .with_graceful_shutdown(shutdown)
-        .await
+    let notify = Arc::clone(&state);
+    let router_state = Arc::clone(&state);
+    let serve = async move {
+        axum::serve(ProxyListener::new(listener), router(router_state))
+            .with_graceful_shutdown(async move {
+                shutdown.await;
+                notify.begin_shutdown();
+            })
+            .await
+    };
+    finish_serve(state, serve).await
+}
+
+/// Wait for `serve` to finish. Once shutdown has been requested, give
+/// in-flight work [`SHUTDOWN_DEADLINE`] and then drop remaining connections.
+async fn finish_serve<F>(state: SharedState, serve: F) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    let mut rx = state.subscribe_shutdown();
+    tokio::pin!(serve);
+    if state.is_shutting_down() {
+        return drain_or_drop(serve).await;
+    }
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut serve => return result,
+            changed = rx.changed() => {
+                if changed.is_err() || *rx.borrow() {
+                    return drain_or_drop(serve).await;
+                }
+            }
+        }
+    }
+}
+
+async fn drain_or_drop<F>(serve: std::pin::Pin<&mut F>) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    match tokio::time::timeout(SHUTDOWN_DEADLINE, serve).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!("shutdown deadline reached; dropping remaining connections");
+            Ok(())
+        }
+    }
 }
 
 struct ProxyListener {
@@ -824,6 +934,7 @@ struct SseConn {
     token_id: String,
     digest: [u8; 32],
     env_ok: bool,
+    shutdown: watch::Receiver<bool>,
 }
 
 async fn sse_access(conn: &SseConn) -> Option<VaultAccess> {
@@ -858,6 +969,7 @@ fn event_stream(
     digest: [u8; 32],
     env_ok: bool,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
+    let shutdown = state.subscribe_shutdown();
     stream::unfold(
         SseConn {
             phase: Phase::Ready(seq),
@@ -867,16 +979,28 @@ fn event_stream(
             token_id,
             digest,
             env_ok,
+            shutdown,
         },
         |mut conn| async move {
             match conn.phase {
                 Phase::Done => None,
                 Phase::Ready(seq) => {
+                    if conn.state.is_shutting_down() {
+                        return None;
+                    }
                     conn.phase = Phase::Live;
                     Some((Ok(sse_event("ready", seq, None)), conn))
                 }
                 Phase::Live => loop {
+                    if *conn.shutdown.borrow() {
+                        return None;
+                    }
                     tokio::select! {
+                        _ = conn.shutdown.changed() => {
+                            if *conn.shutdown.borrow() {
+                                return None;
+                            }
+                        }
                         ev = conn.sub.recv() => {
                             match ev {
                                 Ok(LiveEvent::Update(VaultEvent { seq, count })) => {
