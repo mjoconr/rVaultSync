@@ -33,6 +33,7 @@ pub mod events;
 pub mod invite;
 pub mod protocol;
 pub mod proxy_protocol;
+pub mod settings;
 pub mod store;
 pub mod tunnel;
 use events::{EventHub, LiveEvent, Subscription, VaultEvent};

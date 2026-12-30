@@ -35,7 +35,7 @@ sudo -u rvault-sync rvault-sync-server token create family-contacts --app rConta
 ![New token output for vault family-contacts, with a placeholder token.](install-3-linux.png)
 
 ```text
-New token 88c69e3e9201eb91 for vault family-contacts (Laptop):
+New token e36b6f38738429e0 for vault family-contacts (Laptop):
 
 rvs_EXAMPLE_TOKEN_DO_NOT_USE
 ```

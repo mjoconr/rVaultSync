@@ -1,2 +1,8 @@
-$ rvault-sync-server tunnel status
-error: no tunnel identity in demo-run/opentunnel — start the server once with --tunnel
+$ sudo rvault-sync-server tunnel on
+The tunnel is on. Waiting for the public address…
+https://sync.abcd.example.com
+hostname  abcd.example.com
+route     sync
+identity  demo-run/opentunnel
+The route name is not authentication. Anyone with the URL can reach the server; vault tokens are still required. The hostname appears in public certificate-transparency logs.
+Put this https address in the apps.

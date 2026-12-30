@@ -4,49 +4,68 @@ You get a public `https://` address when the machine has no public IP.
 
 The tunnel is off until you turn it on.
 
-1. See that no tunnel address is saved yet.
+1. Turn the tunnel on. This writes the setting, restarts the sync server, and prints the public address.
 
 ```bash
-sudo -u rvault-sync rvault-sync-server tunnel status
+sudo rvault-sync-server tunnel on
 ```
 
-![Tunnel status saying there is no tunnel identity yet.](tunnel-1-linux.png)
+![Tunnel on printing the demo https address.](tunnel-1-linux.png)
 
 ```text
-error: no tunnel identity in demo-run/opentunnel — start the server once with --tunnel
+https://sync.abcd.example.com
 ```
 
-2. Turn the tunnel on in the settings file, then restart the sync server.
+2. Put that `https://` address in the apps.
+
+3. Turn the tunnel off when you no longer need it. The saved identity stays, so turning it back on gives the same address.
 
 ```bash
-# in /etc/rvault-sync/sync.env
-RVAULT_SYNC_TUNNEL=1
-```
-
-3. Start the server once with the tunnel on, then print the public URL.
-
-```bash
-sudo -u rvault-sync rvault-sync-server tunnel status
+sudo rvault-sync-server tunnel off
 ```
 
 ## Done
 
-The local health check still works while the tunnel is off or starting.
+The public tunnel address is on screen.
 
-![Health check while the tunnel is not yet on.](tunnel-done-linux.png)
+![Tunnel status showing the demo https address.](tunnel-done-linux.png)
 
 ```text
-{"service":"rvault-sync-server","status":"ok","version":"0.5.2"}
+https://sync.abcd.example.com
 ```
 
 ## If it goes wrong
 
-- Still no URL: confirm `RVAULT_SYNC_TUNNEL=1` and restart.
+- The command asks for sudo: run it with `sudo`.
+- The address is not ready yet: wait a minute, then run `tunnel status`.
 - Relay down: the server keeps working on the machine and retries.
 - Apps offline: paste the tunnel `https://` URL, not a local address.
 
 <details>
 <summary>More detail</summary>
+
+On a Mac installed with the installer, the same commands work without `sudo`. The settings file is `~/Library/Application Support/rvault-sync/sync.env`.
+
+You can still turn the tunnel on by setting `RVAULT_SYNC_TUNNEL=1` in `/etc/rvault-sync/sync.env` (or the Mac settings file) and restarting the service:
+
+```bash
+RVAULT_SYNC_TUNNEL=1
+# Optional. Default is a random 16-character name, saved so the URL stays the same after a restart.
+# RVAULT_SYNC_TUNNEL_ROUTE=sync
+# Optional. Point at a relay you run yourself:
+# RVAULT_SYNC_TUNNEL_API=https://tunnel.example.com
+# Optional. Default is an opentunnel directory next to the database:
+# RVAULT_SYNC_TUNNEL_DIR=/var/lib/rvault-sync/opentunnel
+```
+
+Or on the command line:
+
+```bash
+rvault-sync-server --db ./sync.sqlite --tunnel
+rvault-sync-server --tunnel --tunnel-route sync --tunnel-api https://tunnel.example.com
+```
+
+`--tunnel` on its own is enough. `tunnel on` and `tunnel off` accept `--env-file` for a non-standard settings file, and `--no-restart` to change only the file.
 
 The tunnel uses OpenTunnel. The helper is inside the same program. TLS ends on your machine, so the relay cannot read vault traffic.
 
@@ -62,6 +81,6 @@ Linux and macOS only. Off by default.
 
 Back up the `opentunnel` folder next to the database if you want the same URL after a restore.
 
-The pictures on this page show a demo server with the tunnel still off, so no real tunnel host name is published.
+The pictures on this page use demo data. The host name is `abcd.example.com`.
 
 </details>

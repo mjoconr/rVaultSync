@@ -1,5 +1,5 @@
 $ rvault-sync-server creator-token create --label "Alex phone" --expires-in-days 90
-New creator token 8c6f2b66dfe3d70f (Alex phone):
+New creator token 9a115517b942a2d5 (Alex phone):
 
 rvs_EXAMPLE_TOKEN_DO_NOT_USE
 

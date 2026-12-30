@@ -27,7 +27,7 @@ sudo -u rvault-sync rvault-sync-server token list
 
 ```text
 TOKEN ID          VAULT ID                               ROLE     LABEL                CREATED               LAST USED             STATUS
-88c69e3e9201eb91  family-contacts                        owner    Laptop               2026-12-29 23:43 UTC  -                     ACTIVE
+e36b6f38738429e0  family-contacts                        owner    Laptop               2026-12-30 00:08 UTC  -                     ACTIVE
 ```
 
 3. Give a vault a short note.
@@ -78,5 +78,7 @@ New tokens are **owner** tokens unless you pass `--role member`. Owner tokens ca
 `vault wipe <vault_id>` clears the server copy and tells apps the shared vault is gone.
 
 App labels and notes stay on the server. They are never sent to the apps.
+
+To turn the reverse tunnel on or off: `sudo rvault-sync-server tunnel on` and `sudo rvault-sync-server tunnel off`. `tunnel status` prints the saved public URL. See [Turn on the tunnel](tunnel.md).
 
 </details>

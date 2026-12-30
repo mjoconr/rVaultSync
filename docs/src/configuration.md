@@ -53,6 +53,8 @@ On Linux the file is `/etc/rvault-sync/sync.env`. On a Mac it is `~/Library/Appl
 | `RVAULT_SYNC_PUBLIC_URL` | none | Address put into invite codes |
 | `RVAULT_SYNC_TUNNEL` | off | Turn on the tunnel |
 
+To turn the tunnel on or off without editing the file, run `sudo rvault-sync-server tunnel on` or `sudo rvault-sync-server tunnel off`. See [Turn on the tunnel](tunnel.md).
+
 Older `RCONTACT_SYNC_*` and `RVAULTWIKI_SYNC_*` names still work.
 
 `RUST_LOG=debug` adds log lines. Tokens and vault contents are never logged.

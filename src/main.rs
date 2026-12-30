@@ -17,9 +17,14 @@
 //! working unchanged.
 
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
+use rvault_sync_server::settings::{
+    can_edit_env_file, default_env_file, env_assignment_value, read_env_file, set_env_assignment,
+    write_env_file_atomic, TUNNEL_KEY,
+};
 use rvault_sync_server::tunnel::{
     load_public_identity, parse_bool, resolve_api_url, validate_route_name, TunnelConfig,
     TunnelRuntime,
@@ -164,7 +169,7 @@ enum Cmd {
     /// Create one-step invite codes (server URL + new vault + token in one string).
     #[command(subcommand)]
     Invite(InviteCmd),
-    /// Show the persisted reverse-tunnel public URL (never the private key).
+    /// Turn the reverse tunnel on or off, or print its public URL.
     #[command(subcommand)]
     Tunnel(TunnelCmd),
 }
@@ -172,7 +177,24 @@ enum Cmd {
 #[derive(Subcommand, Debug)]
 enum TunnelCmd {
     /// Print the public tunnel URL saved under the data directory.
+    #[command(after_help = "Example:\n  sudo -u rvault-sync rvault-sync-server tunnel status")]
     Status,
+    /// Turn the tunnel on, restart the service, and print the public https address.
+    #[command(after_help = "Example:\n  sudo rvault-sync-server tunnel on")]
+    On(TunnelToggleArgs),
+    /// Turn the tunnel off and restart the service. The saved identity is kept.
+    #[command(after_help = "Example:\n  sudo rvault-sync-server tunnel off")]
+    Off(TunnelToggleArgs),
+}
+
+#[derive(Args, Debug)]
+struct TunnelToggleArgs {
+    /// Settings file to edit. Default: the service settings file for this install.
+    #[arg(long)]
+    env_file: Option<PathBuf>,
+    /// Only change the settings file; do not restart the service.
+    #[arg(long)]
+    no_restart: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -402,9 +424,23 @@ fn main() -> ExitCode {
             let db = admin_db(cli.db);
             open_existing_db(&db).and_then(|conn| cli::creator_token(&conn, c))
         }
-        Some(Cmd::Tunnel(TunnelCmd::Status)) => {
+        Some(Cmd::Tunnel(cmd)) => {
             let db = admin_db(cli.db.clone());
-            tunnel_status(&db, cli.serve.tunnel_dir.as_deref())
+            match cmd {
+                TunnelCmd::Status => tunnel_status(&db, cli.serve.tunnel_dir.as_deref()),
+                TunnelCmd::On(args) => tunnel_set(
+                    true,
+                    args,
+                    cli.db.as_deref(),
+                    cli.serve.tunnel_dir.as_deref(),
+                ),
+                TunnelCmd::Off(args) => tunnel_set(
+                    false,
+                    args,
+                    cli.db.as_deref(),
+                    cli.serve.tunnel_dir.as_deref(),
+                ),
+            }
         }
     };
     match result {
@@ -481,10 +517,12 @@ fn tunnel_config(db: &Path, args: &ServeArgs) -> Result<TunnelConfig, String> {
 }
 
 fn tunnel_status(db: &Path, tunnel_dir: Option<&Path>) -> Result<(), String> {
-    let dir = tunnel_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| TunnelConfig::default_identity_dir(db));
-    match load_public_identity(&dir)? {
+    let dir = identity_dir(db, tunnel_dir, None);
+    print_tunnel_status(&dir)
+}
+
+fn print_tunnel_status(dir: &Path) -> Result<(), String> {
+    match load_public_identity(dir)? {
         Some(id) => {
             println!("{}", id.url);
             eprintln!("hostname  {}", id.hostname);
@@ -503,6 +541,205 @@ fn tunnel_status(db: &Path, tunnel_dir: Option<&Path>) -> Result<(), String> {
             "no tunnel identity in {} — start the server once with --tunnel",
             dir.display()
         )),
+    }
+}
+
+/// How long `tunnel on` waits for the public URL after a restart.
+const TUNNEL_URL_WAIT: Duration = Duration::from_secs(20);
+
+fn identity_dir(db: &Path, tunnel_dir: Option<&Path>, env_file: Option<&Path>) -> PathBuf {
+    if let Some(dir) = tunnel_dir {
+        return dir.to_path_buf();
+    }
+    if let Some(env) = env_file {
+        if let Ok(contents) = read_env_file(env) {
+            if let Some(dir) =
+                env_assignment_value(&contents, "RVAULT_SYNC_TUNNEL_DIR").filter(|s| !s.is_empty())
+            {
+                return PathBuf::from(dir);
+            }
+            if let Some(db_path) =
+                env_assignment_value(&contents, "RVAULT_SYNC_DB").filter(|s| !s.is_empty())
+            {
+                return TunnelConfig::default_identity_dir(Path::new(&db_path));
+            }
+        }
+    }
+    TunnelConfig::default_identity_dir(db)
+}
+
+fn sudo_needed() -> String {
+    "need permission to change the tunnel setting; run this command with sudo".into()
+}
+
+fn current_euid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        unsafe { geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        1
+    }
+}
+
+fn can_restart_service() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        current_euid() == 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+fn restart_service() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = Command::new("systemctl")
+            .args(["restart", rvault_sync_server::settings::SYSTEMD_UNIT])
+            .status()
+            .map_err(|e| format!("cannot restart the service: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("cannot restart the service; run this command with sudo".into())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let target = format!(
+            "gui/{}/{}",
+            current_euid(),
+            rvault_sync_server::settings::LAUNCHD_LABEL
+        );
+        let kick = Command::new("launchctl")
+            .args(["kickstart", "-k", &target])
+            .status()
+            .map_err(|e| format!("cannot restart the service: {e}"))?;
+        if kick.success() {
+            return Ok(());
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "cannot restart the service: HOME is not set".to_string())?;
+        let plist = home.join("Library/LaunchAgents").join(format!(
+            "{}.plist",
+            rvault_sync_server::settings::LAUNCHD_LABEL
+        ));
+        let boot = Command::new("launchctl")
+            .args(["bootstrap", &format!("gui/{}", current_euid())])
+            .arg(&plist)
+            .status()
+            .map_err(|e| format!("cannot restart the service: {e}"))?;
+        if boot.success() {
+            Ok(())
+        } else {
+            Err("cannot restart the service; is rVaultSync installed on this Mac?".into())
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err("turning the tunnel on or off is supported on Linux and macOS only".into())
+    }
+}
+
+fn tunnel_enabled_in(contents: &str) -> bool {
+    env_assignment_value(contents, TUNNEL_KEY)
+        .as_deref()
+        .and_then(|v| parse_bool(v).ok())
+        .unwrap_or(false)
+}
+
+fn wait_for_tunnel_url(dir: &Path) -> bool {
+    let deadline = Instant::now() + TUNNEL_URL_WAIT;
+    loop {
+        if matches!(load_public_identity(dir), Ok(Some(_))) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn tunnel_set(
+    enable: bool,
+    args: TunnelToggleArgs,
+    db_flag: Option<&Path>,
+    tunnel_dir_flag: Option<&Path>,
+) -> Result<(), String> {
+    let env_path = args.env_file.clone().unwrap_or_else(default_env_file);
+    if !can_edit_env_file(&env_path) {
+        return Err(sudo_needed());
+    }
+    if !args.no_restart && !can_restart_service() {
+        return Err(sudo_needed());
+    }
+
+    let current = read_env_file(&env_path)
+        .map_err(|e| format!("cannot read settings file {}: {e}", env_path.display()))?;
+    let updated = set_env_assignment(&current, TUNNEL_KEY, if enable { "1" } else { "0" });
+    if updated != current {
+        write_env_file_atomic(&env_path, &updated)
+            .map_err(|e| format!("cannot write settings file {}: {e}", env_path.display()))?;
+    }
+
+    if args.no_restart {
+        if enable {
+            eprintln!(
+                "The tunnel is set to on in {}. Restart the service for the change to take effect.",
+                env_path.display()
+            );
+        } else {
+            eprintln!(
+                "The tunnel is set to off in {}. Restart the service for the change to take effect.",
+                env_path.display()
+            );
+            eprintln!(
+                "The saved tunnel identity was kept, so turning it back on uses the same address."
+            );
+        }
+        return Ok(());
+    }
+
+    restart_service()?;
+
+    let db = db_flag
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| admin_db(None));
+    let dir = identity_dir(&db, tunnel_dir_flag, Some(&env_path));
+
+    if enable {
+        eprintln!("The tunnel is on. Waiting for the public address…");
+        if wait_for_tunnel_url(&dir) {
+            print_tunnel_status(&dir)?;
+            eprintln!("Put this https address in the apps.");
+            Ok(())
+        } else {
+            eprintln!("The tunnel is on, but the public address is not ready yet.");
+            eprintln!("Run `rvault-sync-server tunnel status` in a minute.");
+            Ok(())
+        }
+    } else {
+        let after = read_env_file(&env_path).unwrap_or_default();
+        if tunnel_enabled_in(&after) {
+            return Err("the tunnel setting is still on after the change".into());
+        }
+        eprintln!("The tunnel is off.");
+        eprintln!(
+            "The saved tunnel identity was kept, so turning it back on uses the same address."
+        );
+        Ok(())
     }
 }
 
@@ -653,6 +890,24 @@ mod tests {
         assert!(matches!(c.cmd, Some(Cmd::Vault(VaultCmd::Tag { .. }))));
         let c = Cli::try_parse_from(["x", "tunnel", "status"]).unwrap();
         assert!(matches!(c.cmd, Some(Cmd::Tunnel(TunnelCmd::Status))));
+        let c = Cli::try_parse_from([
+            "x",
+            "tunnel",
+            "on",
+            "--env-file",
+            "demo.env",
+            "--no-restart",
+        ])
+        .unwrap();
+        match c.cmd {
+            Some(Cmd::Tunnel(TunnelCmd::On(args))) => {
+                assert_eq!(args.env_file, Some(PathBuf::from("demo.env")));
+                assert!(args.no_restart);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let c = Cli::try_parse_from(["x", "tunnel", "off"]).unwrap();
+        assert!(matches!(c.cmd, Some(Cmd::Tunnel(TunnelCmd::Off(_)))));
     }
 
     #[test]

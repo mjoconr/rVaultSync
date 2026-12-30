@@ -1,4 +1,4 @@
 {
-  "command": "curl -s http://127.0.0.1:8787/health",
-  "output": "{\"service\":\"rvault-sync-server\",\"status\":\"ok\",\"version\":\"0.5.2\"}\n"
+  "command": "sudo -u rvault-sync rvault-sync-server tunnel status",
+  "output": "https://sync.abcd.example.com\nhostname  abcd.example.com\nroute     sync\nidentity  demo-run/opentunnel\nThe route name is not authentication. Anyone with the URL can reach the server; vault tokens are still required. The hostname appears in public certificate-transparency logs.\n"
 }

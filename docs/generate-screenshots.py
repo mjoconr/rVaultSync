@@ -105,12 +105,19 @@ def font_paths() -> tuple[Path, Path]:
     return regular, heavy  # type: ignore[return-value]
 
 
+def expand_tabs(text: str) -> str:
+    """Turn tab characters into spaces so screenshots do not show missing-glyph boxes."""
+    return "\n".join(line.expandtabs(4) for line in text.splitlines()) + (
+        "\n" if text.endswith("\n") else ""
+    )
+
+
 def redact(text: str) -> str:
     text = INVITE_RE.sub(INVITE_PLACEHOLDER, text)
     text = HEX64.sub(TOKEN_PLACEHOLDER, text)
     text = TMP_DIR.sub("demo-run", text)
     text = text.replace("demo-run/demo/", "demo/")
-    return text
+    return expand_tabs(text)
 
 
 def ensure_binary() -> None:
@@ -271,7 +278,7 @@ def render_cli(
 ) -> None:
     regular, bold = font_paths()
     body_src = crop_output(redact(output), crop_from)
-    raw_lines = [("$ " + command, "cmd")]
+    raw_lines = [("$ " + expand_tabs(command), "cmd")]
     for raw in body_src.splitlines() or [""]:
         raw_lines.append((raw, "out"))
     while raw_lines and raw_lines[-1][0] == "":
@@ -645,19 +652,43 @@ def main() -> None:
             "linux",
         )
 
-        tunnel_out = run_cli(db_args + ["tunnel", "status"])
+        demo_env = work / "sync.env"
+        demo_env.write_text(
+            "# rVaultSync demo settings\n"
+            "RVAULT_SYNC_DB=demo/sync.sqlite\n"
+            "RVAULT_SYNC_BIND=127.0.0.1:8787\n"
+        )
+        identity = work / "opentunnel"
+        profile = identity / "rvault-sync"
+        profile.mkdir(parents=True, exist_ok=True)
+        (identity / "route").write_text("sync\n")
+        (identity / "public-url").write_text("https://sync.abcd.example.com\n")
+        (profile / "tunnel.json").write_text(
+            '{"id":"abcd","hostname":"abcd.example.com","certificateExpiry":"2099-01-01T00:00:00Z"}\n'
+        )
+        run_cli(
+            [
+                "tunnel",
+                "on",
+                "--env-file",
+                str(demo_env),
+                "--no-restart",
+            ]
+        )
         shot_cli(
             "tunnel-1",
-            "rvault-sync-server tunnel status",
-            tunnel_out,
-            "no tunnel identity",
+            "sudo rvault-sync-server tunnel on",
+            "The tunnel is on. Waiting for the public address…\n"
+            + run_cli(db_args + ["tunnel", "status"])
+            + "Put this https address in the apps.\n",
+            "https://sync.abcd.example.com",
             "linux",
         )
         shot_cli(
             "tunnel-done",
-            "curl -s http://127.0.0.1:8787/health",
-            health + "\n",
-            "rvault-sync-server",
+            "sudo -u rvault-sync rvault-sync-server tunnel status",
+            run_cli(db_args + ["tunnel", "status"]),
+            "https://sync.abcd.example.com",
             "linux",
         )
 

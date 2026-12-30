@@ -10,25 +10,25 @@ $ cat deploy/Caddyfile.example
 # --bind port.
 
 sync.example.com {
-	encode gzip
+    encode gzip
 
-	# Keep in step with --max-body-mib (default 160 MiB) plus some headroom.
-	request_body {
-		max_size 170MB
-	}
+    # Keep in step with --max-body-mib (default 160 MiB) plus some headroom.
+    request_body {
+        max_size 170MB
+    }
 
-	reverse_proxy 127.0.0.1:8787
+    reverse_proxy 127.0.0.1:8787
 
-	header {
-		Strict-Transport-Security "max-age=31536000"
-		X-Content-Type-Options "nosniff"
-		Referrer-Policy "no-referrer"
-		-Server
-	}
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
 }
 
 # A second, independent instance (e.g. a different household or team):
 # sync2.example.com {
-# 	encode gzip
-# 	reverse_proxy 127.0.0.1:8788
+#   encode gzip
+#   reverse_proxy 127.0.0.1:8788
 # }

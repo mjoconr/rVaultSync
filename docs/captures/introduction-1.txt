@@ -18,7 +18,7 @@ Commands:
   token          Manage per-vault Bearer tokens (stored only as SHA-256 hashes)
   creator-token  Issue, list or revoke creator tokens (trusted devices may provision vaults)
   invite         Create one-step invite codes (server URL + new vault + token in one string)
-  tunnel         Show the persisted reverse-tunnel public URL (never the private key)
+  tunnel         Turn the reverse tunnel on or off, or print its public URL
   help           Print this message or the help of the given subcommand(s)
 
 Options:

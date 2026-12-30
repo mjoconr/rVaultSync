@@ -1,2 +1,2 @@
 $ sqlite3 /var/lib/rvault-sync/sync.sqlite ".backup /var/lib/rvault-sync/sync.sqlite.bak"
--rw-r--r-- 1 ubuntu ubuntu 94208 Dec 29 23:43 /var/lib/rvault-sync/sync.sqlite.bak
+-rw-r--r-- 1 ubuntu ubuntu 94208 Dec 30 00:08 /var/lib/rvault-sync/sync.sqlite.bak

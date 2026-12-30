@@ -1,4 +1,4 @@
 {
   "command": "rvault-sync-server creator-token create --label \"Alex phone\" --expires-in-days 90",
-  "output": "New creator token 8c6f2b66dfe3d70f (Alex phone):\n\nrvs_EXAMPLE_TOKEN_DO_NOT_USE\n\nCopy it now: it is stored only as a SHA-256 hash and cannot be shown again.\nGive it only to a trusted device. Use it to create a shared vault in the app.\nrContact and rCamMonitor: Settings \u2192 Shared \u2192 Create Shared Vault.\n"
+  "output": "New creator token 9a115517b942a2d5 (Alex phone):\n\nrvs_EXAMPLE_TOKEN_DO_NOT_USE\n\nCopy it now: it is stored only as a SHA-256 hash and cannot be shown again.\nGive it only to a trusted device. Use it to create a shared vault in the app.\nrContact and rCamMonitor: Settings \u2192 Shared \u2192 Create Shared Vault.\n"
 }
