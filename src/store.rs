@@ -106,7 +106,7 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -115,7 +115,7 @@ fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
-fn from_hex32(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn from_hex32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 || !s.is_ascii() {
         return None;
     }
@@ -237,6 +237,36 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS wiped_vaults (
              vault_id TEXT PRIMARY KEY,
              wiped_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS invite_bundles (
+             id TEXT PRIMARY KEY,
+             creator_id TEXT NOT NULL,
+             app TEXT NOT NULL DEFAULT '',
+             label TEXT NOT NULL DEFAULT '',
+             state TEXT NOT NULL,
+             salt BLOB,
+             kdf_m INTEGER,
+             kdf_t INTEGER,
+             kdf_p INTEGER,
+             auth_hash TEXT,
+             server_secret TEXT,
+             ciphertext BLOB,
+             created_at INTEGER NOT NULL,
+             expires_at INTEGER NOT NULL,
+             attempts INTEGER NOT NULL DEFAULT 0,
+             issued_at INTEGER,
+             closed_at INTEGER,
+             retry_hash TEXT,
+             token_hash TEXT,
+             personal_vault_id TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_invite_bundles_creator
+             ON invite_bundles(creator_id, state);
+         CREATE TABLE IF NOT EXISTS invite_bundle_invites (
+             bundle_id TEXT NOT NULL,
+             vault_id TEXT NOT NULL,
+             invite_id TEXT NOT NULL,
+             PRIMARY KEY (bundle_id, invite_id)
          );",
     )?;
     if !table_has_column(conn, "vault_tokens", "role")? {
@@ -410,7 +440,7 @@ pub fn clean_label(label: &str) -> AdminResult<String> {
     Ok(label.to_string())
 }
 
-fn random_hex32() -> Zeroizing<String> {
+pub(crate) fn random_hex32() -> Zeroizing<String> {
     let mut raw = Zeroizing::new([0u8; 32]);
     sys_rng().fill_bytes(raw.as_mut());
     Zeroizing::new(to_hex(raw.as_ref()))
@@ -472,12 +502,12 @@ pub fn create_token_with_role(
 }
 
 /// OS entropy source (infallible wrapper: a failing OS RNG aborts via panic).
-fn sys_rng() -> UnwrapErr<SysRng> {
+pub(crate) fn sys_rng() -> UnwrapErr<SysRng> {
     UnwrapErr(SysRng)
 }
 
 /// A random RFC 4122 version-4 UUID from the OS CSPRNG.
-fn uuid_v4() -> String {
+pub(crate) fn uuid_v4() -> String {
     let mut b = [0u8; 16];
     sys_rng().fill_bytes(&mut b);
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -1163,7 +1193,8 @@ pub fn provision_vault(
         return Err(AdminError::VaultExists(vault_id));
     }
     if let Some(max) = creator.max_vaults {
-        if creator.vaults_created >= max {
+        let reserved = crate::bundle::open_bundle_reservations(conn, creator_id)?;
+        if creator.vaults_created + reserved >= max {
             return Err(AdminError::QuotaExceeded(
                 "creator token vault quota reached".into(),
             ));

@@ -88,12 +88,14 @@ async fn legacy_rcontact_database_upgrades_in_place() {
             "creator_tokens",
             "creator_vaults",
             "envelopes",
+            "invite_bundle_invites",
+            "invite_bundles",
             "member_invites",
             "vault_meta",
             "vault_tokens",
             "wiped_vaults",
         ],
-        "migration adds vault_meta, roles, creator tokens, member invites and wipe tombstones"
+        "migration adds vault_meta, roles, creator tokens, member invites, wipe tombstones and invite bundles"
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());

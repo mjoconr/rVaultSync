@@ -199,6 +199,85 @@ pub struct ListInvitesResponse {
     pub invites: Vec<InviteMeta>,
 }
 
+/// Inner member invite recorded when a bundle is created.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundleInviteRef {
+    pub vault_id: String,
+    pub invite_id: String,
+}
+
+/// `POST /v1/invite-bundles` — creator token reserves a personal vault.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateBundleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Lifetime in seconds (60 … 7 days). Default: 48 hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invites: Vec<BundleInviteRef>,
+}
+
+/// Bundle id and `server_secret` returned once at creation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateBundleResponse {
+    pub id: String,
+    pub server_secret: String,
+    pub expires_at: i64,
+}
+
+/// Argon2id parameters stored with a bundle payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundleKdf {
+    pub alg: String,
+    /// Memory cost in KiB.
+    pub m: i64,
+    pub t: i64,
+    pub p: i64,
+}
+
+/// `PUT /v1/invite-bundles/payload` — upload ciphertext once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadBundlePayloadRequest {
+    pub id: String,
+    pub ciphertext: String,
+    pub salt: String,
+    pub kdf: BundleKdf,
+    pub auth_hash: String,
+}
+
+/// Bundle metadata returned to the owning creator (never secrets).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundleMeta {
+    pub id: String,
+    pub app: String,
+    pub label: String,
+    pub state: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub attempts: i64,
+    pub has_payload: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_vault_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListBundlesResponse {
+    pub bundles: Vec<BundleMeta>,
+}
+
+/// `POST /v1/invite-bundles/revoke` — close a bundle by id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeBundleRequest {
+    pub id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

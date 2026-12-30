@@ -21,7 +21,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use base64::Engine;
@@ -31,6 +31,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
+pub mod bundle;
 pub mod events;
 pub mod invite;
 pub mod protocol;
@@ -40,10 +41,12 @@ pub mod store;
 pub mod tunnel;
 use events::{EventHub, LiveEvent, Subscription, VaultEvent};
 use protocol::{
-    CreateInviteRequest, CreateInviteResponse, CreateVaultRequest, CreateVaultResponse, Envelope,
-    ErrorResponse, InviteMeta, ListInvitesResponse, ListTokensResponse, MintMemberRequest,
+    BundleKdf, BundleMeta, CreateBundleRequest, CreateBundleResponse, CreateInviteRequest,
+    CreateInviteResponse, CreateVaultRequest, CreateVaultResponse, Envelope, ErrorResponse,
+    InviteMeta, ListBundlesResponse, ListInvitesResponse, ListTokensResponse, MintMemberRequest,
     MintMemberResponse, PullResponse, PushRequest, PushResponse, RedeemInviteRequest,
-    RedeemInviteResponse, StoredEnvelope, TokenMeta, VaultStatusResponse, WipeVaultResponse,
+    RedeemInviteResponse, RevokeBundleRequest, StoredEnvelope, TokenMeta,
+    UploadBundlePayloadRequest, VaultStatusResponse, WipeVaultResponse,
 };
 use store::VaultAccess;
 pub use store::{valid_id, TokenRole};
@@ -381,6 +384,20 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/v1/vaults/{vault_id}/invites/{invite_id}/revoke",
             post(revoke_member_invite).layer(DefaultBodyLimit::max(ADMIN_BODY)),
+        )
+        .route(
+            "/v1/invite-bundles",
+            get(list_invite_bundles)
+                .post(create_invite_bundle)
+                .layer(DefaultBodyLimit::max(ADMIN_BODY)),
+        )
+        .route(
+            "/v1/invite-bundles/payload",
+            put(upload_invite_bundle_payload).layer(DefaultBodyLimit::max(ADMIN_BODY)),
+        )
+        .route(
+            "/v1/invite-bundles/revoke",
+            post(revoke_invite_bundle).layer(DefaultBodyLimit::max(ADMIN_BODY)),
         )
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
@@ -1437,6 +1454,187 @@ async fn list_vault_invites(
             })
             .collect();
         Ok(Json(ListInvitesResponse { invites }))
+    })
+    .await
+}
+
+fn bundle_error(e: store::AdminError) -> ApiError {
+    match e {
+        store::AdminError::QuotaExceeded(_) => {
+            ApiError::new(StatusCode::FORBIDDEN, "quota exceeded")
+        }
+        store::AdminError::LimitReached(m) => ApiError::new(StatusCode::FORBIDDEN, m),
+        store::AdminError::InviteNotFound(_) | store::AdminError::CreatorTokenNotFound(_) => {
+            ApiError::new(StatusCode::NOT_FOUND, "not found")
+        }
+        store::AdminError::InviteAlreadyClosed(_) => {
+            ApiError::new(StatusCode::CONFLICT, "already closed")
+        }
+        store::AdminError::InvalidMeta(_) | store::AdminError::InvalidVaultId(_) => {
+            bad_request("invalid request")
+        }
+        other => admin_error(other),
+    }
+}
+
+fn bundle_meta(info: bundle::BundleInfo) -> BundleMeta {
+    BundleMeta {
+        id: info.id,
+        app: info.app,
+        label: info.label,
+        state: info.state.as_str().to_string(),
+        created_at: info.created_at,
+        expires_at: info.expires_at,
+        attempts: info.attempts,
+        has_payload: info.has_payload,
+        issued_at: info.issued_at,
+        closed_at: info.closed_at,
+        personal_vault_id: info.personal_vault_id,
+    }
+}
+
+async fn authorize_creator(
+    state: &SharedState,
+    headers: &HeaderMap,
+) -> Result<store::CreatorTokenInfo, ApiError> {
+    let token = bearer_token(headers);
+    if token.is_empty() {
+        return Err(unauthorized());
+    }
+    let d = digest(token);
+    let presented = token.to_string();
+    let st = Arc::clone(state);
+    run_blocking(move || {
+        let conn = st.db.lock().map_err(internal)?;
+        if let Some(creator) = store::creator_token_auth(&conn, &d).map_err(internal)? {
+            return Ok(creator);
+        }
+        let vault_tok = store::any_vault_token_matches(&conn, &d).map_err(internal)?;
+        drop(conn);
+        if vault_tok || st.auth.matches_any(&presented) {
+            Err(forbidden())
+        } else {
+            Err(unauthorized())
+        }
+    })
+    .await
+}
+
+/// `POST /v1/invite-bundles` — creator token creates a bundle and reserves quota.
+async fn create_invite_bundle(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateBundleRequest>,
+) -> Result<(StatusCode, Json<CreateBundleResponse>), ApiError> {
+    let creator = authorize_creator(&state, &headers).await?;
+    let invites: Vec<bundle::BundleInviteRef> = req
+        .invites
+        .into_iter()
+        .map(|i| bundle::BundleInviteRef {
+            vault_id: i.vault_id,
+            invite_id: i.invite_id,
+        })
+        .collect();
+    let st = Arc::clone(&state);
+    let created = run_blocking(move || {
+        let mut conn = st.db.lock().map_err(internal)?;
+        bundle::create_bundle(
+            &mut conn,
+            &creator.id,
+            req.app.as_deref().unwrap_or(""),
+            req.label.as_deref().unwrap_or(""),
+            req.expires_in_secs,
+            &invites,
+        )
+        .map_err(bundle_error)
+    })
+    .await?;
+    tracing::info!(
+        bundle = %created.info.id,
+        creator = %created.info.creator_id,
+        "invite bundle created"
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateBundleResponse {
+            id: created.info.id,
+            server_secret: created.server_secret.to_string(),
+            expires_at: created.info.expires_at,
+        }),
+    ))
+}
+
+/// `PUT /v1/invite-bundles/payload` — upload ciphertext once.
+async fn upload_invite_bundle_payload(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<UploadBundlePayloadRequest>,
+) -> Result<Json<BundleMeta>, ApiError> {
+    let creator = authorize_creator(&state, &headers).await?;
+    let ciphertext = base64::engine::general_purpose::STANDARD
+        .decode(req.ciphertext.trim())
+        .map_err(|_| bad_request("invalid request"))?;
+    let salt = base64::engine::general_purpose::STANDARD
+        .decode(req.salt.trim())
+        .map_err(|_| bad_request("invalid request"))?;
+    let BundleKdf { alg, m, t, p } = req.kdf;
+    let st = Arc::clone(&state);
+    let info = run_blocking(move || {
+        let mut conn = st.db.lock().map_err(internal)?;
+        let info = bundle::upload_payload(
+            &mut conn,
+            &creator.id,
+            &req.id,
+            bundle::PayloadUpload {
+                ciphertext: &ciphertext,
+                salt: &salt,
+                kdf_alg: &alg,
+                kdf_m: m,
+                kdf_t: t,
+                kdf_p: p,
+                auth_hash: &req.auth_hash,
+            },
+        )
+        .map_err(bundle_error)?;
+        tracing::info!(bundle = %info.id, creator = %info.creator_id, "invite bundle payload stored");
+        Ok(info)
+    })
+    .await?;
+    Ok(Json(bundle_meta(info)))
+}
+
+/// `GET /v1/invite-bundles` — list the caller's bundles without secrets.
+async fn list_invite_bundles(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+) -> Result<Json<ListBundlesResponse>, ApiError> {
+    let creator = authorize_creator(&state, &headers).await?;
+    let st = Arc::clone(&state);
+    run_blocking(move || {
+        let conn = st.db.lock().map_err(internal)?;
+        let bundles = bundle::list_bundles(&conn, &creator.id)
+            .map_err(bundle_error)?
+            .into_iter()
+            .map(bundle_meta)
+            .collect();
+        Ok(Json(ListBundlesResponse { bundles }))
+    })
+    .await
+}
+
+/// `POST /v1/invite-bundles/revoke` — close a bundle owned by the caller.
+async fn revoke_invite_bundle(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Json(req): Json<RevokeBundleRequest>,
+) -> Result<Json<BundleMeta>, ApiError> {
+    let creator = authorize_creator(&state, &headers).await?;
+    let st = Arc::clone(&state);
+    run_blocking(move || {
+        let mut conn = st.db.lock().map_err(internal)?;
+        let info = bundle::revoke_bundle(&mut conn, &creator.id, &req.id).map_err(bundle_error)?;
+        tracing::info!(bundle = %info.id, creator = %info.creator_id, "invite bundle revoked");
+        Ok(Json(bundle_meta(info)))
     })
     .await
 }

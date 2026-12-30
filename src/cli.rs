@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use rvault_sync_server::invite::InvitePayload;
 use rvault_sync_server::store::{self, fmt_bytes, fmt_ts, NewToken, TokenRole};
 
-use crate::{CreatorTokenCmd, InviteCmd, TokenCmd, VaultCmd};
+use crate::{BundleCmd, CreatorTokenCmd, InviteCmd, TokenCmd, VaultCmd};
 
 fn opt_ts(t: Option<i64>) -> String {
     t.map_or_else(|| "-".into(), fmt_ts)
@@ -319,6 +319,46 @@ pub fn invite(
                      Revoke it any time with: rvault-sync-server token revoke {token_id}"
                 );
             }
+            Ok(())
+        }
+    }
+}
+
+pub fn bundle(conn: &mut Connection, cmd: BundleCmd) -> Result<(), String> {
+    match cmd {
+        BundleCmd::List => {
+            let rows =
+                rvault_sync_server::bundle::list_all_bundles(conn).map_err(|e| e.to_string())?;
+            if rows.is_empty() {
+                eprintln!("no invite bundles");
+                return Ok(());
+            }
+            println!(
+                "{:<32}  {:<16}  {:<12}  {:<10}  {:<20}  {:<20}  PAYLOAD",
+                "BUNDLE ID", "CREATOR", "APP", "STATE", "CREATED", "EXPIRES"
+            );
+            for b in rows {
+                println!(
+                    "{:<32}  {:<16}  {:<12}  {:<10}  {:<20}  {:<20}  {}",
+                    b.id,
+                    b.creator_id,
+                    if b.app.is_empty() { "-" } else { &b.app },
+                    b.state.as_str(),
+                    fmt_ts(b.created_at),
+                    fmt_ts(b.expires_at),
+                    if b.has_payload { "yes" } else { "no" }
+                );
+            }
+            Ok(())
+        }
+        BundleCmd::Revoke { bundle_id } => {
+            let closed = rvault_sync_server::bundle::admin_revoke_bundle(conn, &bundle_id)
+                .map_err(|e| e.to_string())?;
+            eprintln!(
+                "revoked invite bundle {} (state {})",
+                closed.id,
+                closed.state.as_str()
+            );
             Ok(())
         }
     }

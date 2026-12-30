@@ -169,6 +169,9 @@ enum Cmd {
     /// Create one-step invite codes (server URL + new vault + token in one string).
     #[command(subcommand)]
     Invite(InviteCmd),
+    /// List or revoke one-code member invite bundles.
+    #[command(subcommand)]
+    Bundle(BundleCmd),
     /// Turn the reverse tunnel on or off, or print its public URL.
     #[command(subcommand)]
     Tunnel(TunnelCmd),
@@ -205,6 +208,14 @@ struct TunnelStatusArgs {
     /// Print one JSON object (state, enabled, url, hostname, route) on stdout.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BundleCmd {
+    /// List invite bundles (never shows secrets).
+    List,
+    /// Revoke one invite bundle by its id (see `bundle list`).
+    Revoke { bundle_id: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -433,6 +444,10 @@ fn main() -> ExitCode {
         Some(Cmd::CreatorToken(c)) => {
             let db = admin_db(cli.db);
             open_existing_db(&db).and_then(|conn| cli::creator_token(&conn, c))
+        }
+        Some(Cmd::Bundle(c)) => {
+            let db = admin_db(cli.db);
+            open_existing_db(&db).and_then(|mut conn| cli::bundle(&mut conn, c))
         }
         Some(Cmd::Tunnel(cmd)) => {
             let db = admin_db(cli.db.clone());
